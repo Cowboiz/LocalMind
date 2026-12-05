@@ -9,6 +9,9 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from localmind.api.schemas import ErrorBody, ErrorResponse
+from localmind.llm.ollama_client import LLMTimeoutError, LLMUnavailableError
+from localmind.services.chat_service import ModelNotInstalledError
+from localmind.storage.repositories import ConversationNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -42,19 +45,38 @@ async def _http_exception_handler(_: Request, exc: Exception) -> JSONResponse:
 async def _validation_exception_handler(_: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestValidationError):
         raise exc
-    # Only location and message: never echo submitted input (may contain private text).
-    errors = [
-        {"loc": list(err.get("loc", ())), "msg": str(err.get("msg", ""))} for err in exc.errors()
-    ]
+    errors = []
+    for err in exc.errors():
+        location = list(err.get("loc", ()))
+        if err.get("type") == "extra_forbidden":
+            # Unknown field names are also user input and may contain private text.
+            location = location[:-1]
+        errors.append({"loc": location, "msg": str(err.get("msg", ""))})
     return error_response(400, "VALIDATION_ERROR", "Invalid request.", {"errors": errors})
 
 
+async def _llm_exception_handler(_: Request, exc: Exception) -> JSONResponse:
+    if isinstance(exc, LLMTimeoutError):
+        message = "Ollama timed out. Retry or increase the configured Ollama timeout."
+    elif isinstance(exc, ModelNotInstalledError):
+        message = "Install the requested model in Ollama or select another installed model."
+    else:
+        message = "Ollama could not complete the request. Check that it is running and retry."
+    return error_response(503, "LLM_UNAVAILABLE", message)
+
+
+async def _conversation_not_found_handler(_: Request, _exc: Exception) -> JSONResponse:
+    return error_response(404, "NOT_FOUND", "Conversation not found.")
+
+
 async def _unhandled_exception_handler(_: Request, exc: Exception) -> JSONResponse:
-    logger.exception("Unhandled error: %s", type(exc).__name__)
+    logger.error("Unhandled error: %s", type(exc).__name__)
     return error_response(500, "INTERNAL_ERROR", "Internal server error.")
 
 
 def register_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
     app.add_exception_handler(RequestValidationError, _validation_exception_handler)
+    app.add_exception_handler(LLMUnavailableError, _llm_exception_handler)
+    app.add_exception_handler(ConversationNotFoundError, _conversation_not_found_handler)
     app.add_exception_handler(Exception, _unhandled_exception_handler)

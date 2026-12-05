@@ -7,34 +7,101 @@ checks are listed as **manual** steps.
 
 ---
 
-## M0 — Project Skeleton (≈ 0.5 day)
+Agent assignment (see AGENTS.md): `B` tasks → Codex (backend), `F` tasks → Antigravity
+(frontend/QA), Claude Code reviews every task before human approval. Each task ends with
+the AGENTS.md handoff report (task id, changes, files, test results, known issues).
 
-- [ ] `pyproject.toml` (Python 3.12, deps, ruff, mypy, pytest config), `.gitignore`, `.env.example`, `README.md`
-- [ ] `config.py` with `pydantic-settings`; validate approved dirs exist, Ollama URL is loopback
-- [ ] `api/main.py` app factory + `TrustedHostMiddleware` + JSON error handlers
-- [ ] `GET /api/v1/health` (Ollama status stubbed via client)
-- [ ] `scripts/run_api.ps1`, `scripts/run_ui.ps1`
+---
+
+## M0 — Project Skeleton (≈ 0.5 day) — ✅ done (commit 90bf1fc)
+
+- [x] `pyproject.toml` (Python ≥ 3.12, deps, ruff, mypy, pytest config), `.gitignore`, `.env.example`, `README.md`
+- [x] `config.py` with `pydantic-settings`; approved dirs validated (missing dir → warning), Ollama URL is loopback
+- [x] `api/main.py` app factory + `TrustedHostMiddleware` + JSON error handlers + FastAPI telemetry disabled
+- [x] `GET /api/v1/health`
+- [x] `scripts/run_api.ps1`, `scripts/run_ui.ps1`
 
 **Acceptance**
 - `pytest` runs green; `ruff check` and `mypy src` clean.
 - `/health` returns 200; request with `Host: evil.com` returns 400.
 - Startup fails with a clear message if `OLLAMA_BASE_URL` is non-loopback.
 
-## M1 — Chat with Local LLM + History (≈ 1.5 days)
+## M1 — Feature CHAT: Chat with a Local LLM (≈ 2 days) — approved 2026-12-05
 
-- [ ] `llm/ollama_client.py`: `chat()`, `list_models()`, timeouts, maps errors → `LLM_UNAVAILABLE`
-- [ ] `storage/db.py` + `001_init.sql` (all tables), migration runner, WAL + FKs
-- [ ] Repositories: conversations, messages
-- [ ] `ChatService` (history window N=10, auto-title)
-- [ ] Routes: `POST /chat` (mode=chat), `GET /models`, conversations list/get/delete
-- [ ] Streamlit: chat page, model picker, sidebar conversation list, delete with confirm
+Design: ARCHITECTURE.md §4.1 / §4.1a. Contract: API_CONTRACT.md `POST /chat`, `GET /models`.
+Out of scope: conversation list/delete UI (→ M1b), streaming, RAG.
 
-**Acceptance**
-- Unit: history window, title truncation, repository CRUD on temp DB.
-- Integration (TestClient + fake LLM): new conversation created; second message reuses it; delete cascades.
-- Validation: empty message / 8,001 chars / unknown field → 400.
-- Ollama stopped → 503 with actionable message (test via fake raising connection error).
-- **Manual:** real chat with `qwen2.5:7b-instruct` works in UI; restart keeps history.
+Dependency graph:
+
+```
+CHAT-B1 ─┬─▶ CHAT-B2 ─┐
+         └─▶ CHAT-B3 ─┴─▶ CHAT-B4 ─▶ CHAT-B5 ─┐
+contract approved ─▶ CHAT-F1 ─▶ CHAT-F2 ──────┴─▶ CHAT-F3 (E2E)
+```
+
+### CHAT-B1 — Error & config foundations (Codex) · deps: none
+- [ ] Domain exceptions mapped in `api/errors.py`: `LLMUnavailableError`→503 `LLM_UNAVAILABLE`, `ModelNotFoundError`→400 `MODEL_NOT_FOUND`, `LLMTimeoutError`→504 `LLM_TIMEOUT`, `ConversationNotFoundError`→404 `NOT_FOUND`, RAG not built→501 `NOT_IMPLEMENTED`
+- [ ] Middleware: request with a body and non-JSON content type → 415
+- [ ] Config: `data_dir`, `ollama_chat_timeout_seconds` (120), `history_max_messages` (10), `history_max_chars` (12,000)
+
+**Acceptance:** one test per mapping above (status + `code`); `text/plain` POST → 415; config bounds validated; error bodies never echo input.
+
+### CHAT-B2 — Ollama chat client (Codex) · deps: B1
+- [ ] `LLMClient.chat(model, messages) -> str` on the Protocol; `OllamaClient` posts `/api/chat` with `stream:false`, `think:false`, chat timeout
+- [ ] Remove `<think>…</think>` blocks from the answer; empty answer after stripping → `LLMUnavailableError`
+- [ ] Error classification: connect/HTTP 5xx/bad JSON → `LLMUnavailableError`; HTTP 404 "model not found" → `ModelNotFoundError`; timeout → `LLMTimeoutError`
+
+**Acceptance:** unit tests with mocked httpx for success, think-stripping, each error class, and that `think:false` + `stream:false` are sent; no real Ollama needed.
+
+### CHAT-B3 — Storage for conversations & messages (Codex) · deps: B1
+- [ ] `storage/db.py`: connection factory (`foreign_keys=ON`, WAL), migration runner (filename order, `schema_version`, transactional)
+- [ ] `migrations/001_chat.sql`: `schema_version`, `conversations`, `messages` only (policy: ARCHITECTURE §6)
+- [ ] `ConversationRepository`: `get`, `recent_messages(id, limit)`, `save_exchange(conversation_id|None, title, user_msg, assistant_msg, model, mode)` in **one transaction**
+
+**Acceptance:** tests on a temp DB: migrations idempotent on restart; `save_exchange` creates conversation + 2 messages atomically (simulated failure → no rows); FK cascade works; Unicode (Vietnamese) round-trips.
+
+### CHAT-B4 — ChatService & prompt builder (Codex) · deps: B2, B3
+- [ ] `services/prompts.py`: system prompt + `build_chat_messages(history, message, sources=None)`
+- [ ] History trimming: last `history_max_messages`, then drop oldest until ≤ `history_max_chars`
+- [ ] `ChatService.send()`: unknown conversation → `ConversationNotFoundError`; default model missing → `LLMUnavailableError`, requested model missing → `ModelNotFoundError`; persist only after a successful answer; auto-title = first user message truncated to 60 chars (no LLM call)
+- [ ] Logging: ids, model, duration, error type only — no message text
+
+**Acceptance:** with `FakeLLMClient` recording calls: second turn includes first turn's history; trimming by count and by chars; LLM failure → zero new rows; log capture contains no message text.
+
+### CHAT-B5 — Routes & wiring (Codex) · deps: B4
+- [ ] `POST /api/v1/chat`, `GET /api/v1/models` exactly per API_CONTRACT.md; `mode="rag"` → 501
+- [ ] DB initialised in app lifespan under `data_dir`
+
+**Acceptance (integration, TestClient + fake LLM + temp DB):** happy path new + existing conversation; empty / whitespace-only / 8,001 chars / unknown field / bad UUID → 400; unknown `conversation_id` → 404; `text/plain` → 415; `mode=rag` → 501; LLM down → 503, timeout → 504, unknown requested model → 400 `MODEL_NOT_FOUND`; response schema matches contract (`mode`, `grounded:false`, `citations:[]`). `pytest`, `ruff`, `mypy` clean.
+
+### CHAT-F1 — UI API client (Antigravity) · deps: approved contract (can start against a stub)
+- [ ] `ui/api_client.py`: `chat(message, conversation_id, model)`, `models()`; per-call timeouts (chat 130 s, others 10 s)
+- [ ] Parse error JSON into `ApiError(status, code, message)`; network failure → `ApiError(code="API_UNREACHABLE")`
+
+**Acceptance:** unit tests with `httpx.MockTransport` for success, each error code, unreachable API, chat timeout value.
+
+### CHAT-F2 — Chat page (Antigravity) · deps: F1
+- [ ] Transcript with `st.chat_message`; `conversation_id` + transcript in `st.session_state`
+- [ ] **Loading:** spinner while waiting; `st.chat_input` disabled; no double submit
+- [ ] **Response:** answer appended; `citations` rendered generically if non-empty (expander: path, page, snippet)
+- [ ] **Error:** user-friendly text per `code` (`LLM_UNAVAILABLE`, `LLM_TIMEOUT`, `MODEL_NOT_FOUND`, `NOT_FOUND`, `API_UNREACHABLE`, fallback); **Retry** resends the kept text; failed turn not shown as answered
+- [ ] Model selector from `GET /models` (default preselected); "New conversation" button; banner when `/health` is degraded
+
+**Acceptance:** Streamlit `AppTest` covers success, each error state, retry, new conversation; input disabled while pending.
+
+### CHAT-F3 — End-to-end check (Antigravity) · deps: B5, F2
+- [ ] Manual browser run with real Ollama (`qwen3:4b`): multi-turn chat, page reload keeps no stale state, stop Ollama → error + retry works after restart
+- [ ] Report results in the handoff (screenshots optional)
+
+**M1 Definition of Done:** all task acceptance criteria met, tests executed and reported,
+Claude Code review passed, human approval before merge.
+
+## M1b — Chat History UI (≈ 0.5 day)
+
+- [ ] Routes: `GET /conversations`, `GET /conversations/{id}/messages`, `DELETE /conversations/{id}` per API_CONTRACT.md
+- [ ] Streamlit sidebar: conversation list, open, delete with confirmation
+
+**Acceptance:** list ordered by `updated_at` desc with paging; delete cascades messages; reopening a conversation continues it; **manual:** restart keeps history.
 
 ## M2 — Ingestion Core: PathGuard, Parsers, Chunker (≈ 1.5 days)
 
@@ -55,6 +122,7 @@ No embeddings yet — pure, well-tested functions.
 
 - [ ] `ollama_client.embed()` with batching (e.g. 32 chunks/request)
 - [ ] `vector_store.py`: Chroma PersistentClient, telemetry off, collection per embedding model, add/delete/query
+- [ ] Migration for `documents`, `index_jobs` (next free number, see ARCHITECTURE §6)
 - [ ] Repositories: documents, index_jobs
 - [ ] `IndexingService`: hash-based incremental indexing, per-file error isolation, mark missing files deleted, progress updates
 - [ ] On startup: `running` jobs → `interrupted`
@@ -71,6 +139,7 @@ No embeddings yet — pure, well-tested functions.
 ## M4 — Document Q&A with Citations (≈ 2 days)
 
 - [ ] `prompts.py`: RAG system prompt (answer only from sources, cite `[n]`, say not-found, treat sources as data), language follows the question
+- [ ] Migration for `citations` (next free number); add `top_k` / `document_ids` to `ChatRequest`; `mode="rag"` stops returning 501
 - [ ] `RagService`: embed query → retrieve → threshold → prompt → LLM → parse `[n]` → validate → save citation snapshots
 - [ ] `POST /chat` with `mode=rag`, `document_ids` filter
 - [ ] Streamlit: RAG toggle, citations under answers (expandable: path, page, snippet)

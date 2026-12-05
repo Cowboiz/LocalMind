@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DIRECTORY_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -30,6 +30,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         populate_by_name=True,
+        hide_input_in_errors=True,
     )
 
     approved_dirs: dict[str, Path] = Field(default_factory=dict)
@@ -41,6 +42,9 @@ class Settings(BaseSettings):
     chat_model: str = Field(default="qwen2.5:7b-instruct", min_length=1)
     embed_model: str = Field(default="bge-m3", min_length=1)
     ollama_timeout_seconds: float = Field(default=2.0, gt=0, le=60)
+    ollama_chat_timeout_seconds: float = Field(default=120.0, gt=0)
+    data_dir: Path = Path("data")
+    api_token: SecretStr = SecretStr("")
 
     @field_validator("approved_dirs")
     @classmethod
@@ -68,7 +72,7 @@ class Settings(BaseSettings):
     def validate_ollama_url_format(cls, value: str) -> str:
         parts = urlsplit(value)
         if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise ValueError(f"OLLAMA_BASE_URL must be an http(s) URL with a host: {value!r}")
+            raise ValueError("OLLAMA_BASE_URL must be an http(s) URL with a host.")
         return value.rstrip("/")
 
     @model_validator(mode="after")

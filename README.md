@@ -4,7 +4,7 @@ Local-first AI assistant for document Q&A and coding support on Windows.
 Everything runs on your machine: FastAPI backend, Streamlit UI, Ollama models.
 
 See `docs/` for the [PRD](docs/PRD.md), [architecture](docs/ARCHITECTURE.md),
-[API contract](docs/API.md) and [milestones](docs/TASKS.md).
+[API contract](docs/API_CONTRACT.md) and [milestones](docs/TASKS.md).
 
 ## Status
 

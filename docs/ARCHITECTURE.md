@@ -58,7 +58,7 @@ framework — dependencies are created in `api/deps.py` and passed explicitly.
 
 ## 4. Sequence Diagrams
 
-### 4.1 Plain chat
+### 4.1 Plain chat (feature CHAT)
 
 ```mermaid
 sequenceDiagram
@@ -66,20 +66,63 @@ sequenceDiagram
     participant UI as Streamlit
     participant API as FastAPI /chat
     participant CS as ChatService
+    participant P as prompts.py
     participant DB as SQLite
     participant LLM as Ollama
-    U->>UI: type message
-    UI->>API: POST /api/v1/chat {mode:"chat"}
-    API->>API: validate (Pydantic, length limits)
-    API->>CS: chat(req)
-    CS->>DB: get/create conversation, load last N messages
-    CS->>DB: insert user message
-    CS->>LLM: POST /api/chat (system + history + message)
-    LLM-->>CS: answer
-    CS->>DB: insert assistant message
-    CS-->>API: ChatResponse
-    API-->>UI: 200 JSON
+    U->>UI: type message, press Enter
+    UI->>UI: disable input, show spinner
+    UI->>API: POST /api/v1/chat {message, mode:"chat", conversation_id?}
+    API->>API: Host + JSON content-type checks, Pydantic validation
+    alt mode == "rag"
+        API-->>UI: 501 NOT_IMPLEMENTED (until M4)
+    end
+    API->>CS: send(message, conversation_id, model)
+    opt conversation_id given
+        CS->>DB: load conversation (404 if missing) + recent messages
+    end
+    CS->>P: build_chat_messages(history, message, sources=None)
+    P-->>CS: [system, …trimmed history, user]
+    CS->>LLM: POST /api/chat {stream:false, think:false}
+    alt error / timeout
+        LLM-->>CS: failure
+        CS-->>API: LLMUnavailable / ModelNotFound / LLMTimeout (nothing stored)
+        API-->>UI: 503 / 400 / 504 JSON error
+        UI->>U: error message + Retry (input text kept)
+    else success
+        LLM-->>CS: answer
+        CS->>CS: strip <think>…</think>
+        CS->>DB: ONE transaction: create conversation if new, insert user + assistant messages
+        CS-->>API: ChatResult
+        API-->>UI: 200 ChatResponse
+        UI->>U: render answer (+ citations if any), re-enable input
+    end
 ```
+
+### 4.1a CHAT design notes
+
+- **Server owns history.** The client sends only `conversation_id`. This keeps context
+  tamper-free, survives page reloads and lets RAG reuse the same history.
+- **Store only on success.** User and assistant messages (and a new conversation row) are
+  written in one SQLite transaction *after* the LLM answers. A failed call leaves no
+  dangling user message; the UI keeps the text for retry.
+- **Context window.** History = last `LOCALMIND_HISTORY_MAX_MESSAGES` (default 10) messages,
+  then oldest messages dropped until total history ≤ `LOCALMIND_HISTORY_MAX_CHARS`
+  (default 12,000). The system prompt and the new message are always kept. Reason: small
+  local models run with a small `num_ctx`.
+- **Thinking models.** Requests send `think: false`; any `<think>…</think>` block that still
+  appears is removed before storing/returning.
+- **Errors.** Domain exceptions (`LLMUnavailableError`, `ModelNotFoundError`,
+  `LLMTimeoutError`, `ConversationNotFoundError`) are mapped to API codes in one place
+  (`api/errors.py`). `MODEL_NOT_FOUND` (400) only when the client named the model; a missing
+  *configured default* model is `LLM_UNAVAILABLE` (503) because the client cannot fix it.
+- **Timeouts.** Ollama health/list calls use `LOCALMIND_OLLAMA_TIMEOUT_SECONDS` (2 s); chat
+  generation uses `LOCALMIND_OLLAMA_CHAT_TIMEOUT_SECONDS` (120 s). The UI's chat timeout must
+  be larger (130 s) so the backend reports `LLM_TIMEOUT` instead of the UI cutting the call.
+- **RAG seams (no extra abstraction).** `prompts.build_chat_messages(..., sources=None)`
+  accepts sources later; the route dispatches on `mode`; `messages.mode` and the response's
+  `grounded` / `citations` fields already exist. RagService (M4) reuses the repositories,
+  prompt builder and LLM client.
+- **Privacy.** Logs contain ids, model name, timings and error types — never message text.
 
 ### 4.2 Indexing job
 
@@ -161,6 +204,24 @@ Question ─▶ embed ─▶ Chroma query ─▶ sources ─▶ prompt ─▶ Ol
 Chunk id = `{document_id}:{chunk_index}` — deterministic, so re-indexing replaces cleanly.
 
 ## 6. Database Schema (SQLite)
+
+### Migration policy (approved 2026-12-05)
+
+One migration file **per feature**, created only when that feature is built — no tables
+before they are needed:
+
+| File | Feature | Tables |
+|------|---------|--------|
+| `001_chat.sql` | CHAT (M1) | `schema_version`, `conversations`, `messages` |
+| `002_rag_citations.sql` | RAG (M4) | `citations` |
+| `003_indexing.sql` | Indexing (M3) | `documents`, `index_jobs` |
+
+(Numbers are assigned in the order features land; the table above is the expected order.)
+Migrations are plain SQL, applied in filename order at startup inside a transaction, and the
+applied version is recorded in `schema_version`. Applied migration files are never edited —
+changes go in a new file.
+
+The target schema after all MVP migrations:
 
 ```sql
 CREATE TABLE schema_version (version INTEGER NOT NULL);
@@ -253,6 +314,10 @@ LOCALMIND_DATA_DIR=./data
 OLLAMA_BASE_URL=http://127.0.0.1:11434
 LOCALMIND_CHAT_MODEL=qwen2.5:7b-instruct
 LOCALMIND_EMBED_MODEL=bge-m3
+LOCALMIND_OLLAMA_TIMEOUT_SECONDS=2           # health / list models
+LOCALMIND_OLLAMA_CHAT_TIMEOUT_SECONDS=120    # chat generation
+LOCALMIND_HISTORY_MAX_MESSAGES=10
+LOCALMIND_HISTORY_MAX_CHARS=12000
 LOCALMIND_CHUNK_SIZE=1000
 LOCALMIND_CHUNK_OVERLAP=150
 LOCALMIND_TOP_K=5
@@ -270,7 +335,7 @@ LocalMind/
 ├── pyproject.toml              # deps, ruff, mypy, pytest config
 ├── .env.example
 ├── .gitignore                  # .env, data/, .venv/
-├── docs/  PRD.md  ARCHITECTURE.md  API.md  TASKS.md
+├── docs/  PRD.md  ARCHITECTURE.md  API_CONTRACT.md  TASKS.md
 ├── scripts/
 │   ├── run_api.ps1
 │   └── run_ui.ps1
@@ -294,7 +359,7 @@ LocalMind/
 │   │   └── chunker.py
 │   ├── storage/
 │   │   ├── db.py               # connection, migrations runner
-│   │   ├── migrations/001_init.sql
+│   │   ├── migrations/001_chat.sql   # one file per feature, see §6
 │   │   ├── repositories.py     # documents, jobs, conversations, messages, citations
 │   │   └── vector_store.py     # Chroma wrapper
 │   └── llm/

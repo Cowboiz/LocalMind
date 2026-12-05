@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from localmind.api.main import create_app
 from localmind.config import Settings
-from localmind.llm.ollama_client import LLMUnavailableError, ModelInfo
+from localmind.llm.ollama_client import ChatMessage, LLMClient, LLMUnavailableError, ModelInfo
 
 ENV_VARS = [
     "OLLAMA_BASE_URL",
@@ -15,6 +15,9 @@ ENV_VARS = [
     "LOCALMIND_CHAT_MODEL",
     "LOCALMIND_EMBED_MODEL",
     "LOCALMIND_OLLAMA_TIMEOUT_SECONDS",
+    "LOCALMIND_OLLAMA_CHAT_TIMEOUT_SECONDS",
+    "LOCALMIND_DATA_DIR",
+    "LOCALMIND_API_TOKEN",
 ]
 
 
@@ -30,18 +33,23 @@ class FakeLLMClient:
     def __init__(self, models: list[str] | None = None, available: bool = True) -> None:
         self.models = models or []
         self.available = available
+        self.chat_calls: list[tuple[str, list[ChatMessage]]] = []
 
     def list_models(self) -> list[ModelInfo]:
         if not self.available:
             raise LLMUnavailableError("Ollama is down (fake).")
         return [ModelInfo(name=name, size_bytes=1) for name in self.models]
 
+    def chat(self, model: str, messages: list[ChatMessage]) -> str:
+        self.chat_calls.append((model, messages))
+        return f"Answer {len(self.chat_calls)}"
+
 
 def make_settings(**overrides: Any) -> Settings:
     return Settings(_env_file=None, **overrides)  # type: ignore[call-arg]
 
 
-def make_client(llm: FakeLLMClient, **settings_overrides: Any) -> TestClient:
+def make_client(llm: LLMClient, **settings_overrides: Any) -> TestClient:
     app = create_app(settings=make_settings(**settings_overrides), llm_client=llm)
     return TestClient(app, base_url="http://localhost")
 
