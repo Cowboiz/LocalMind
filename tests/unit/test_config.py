@@ -1,0 +1,97 @@
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from localmind.config import Settings, is_loopback_host
+from tests.conftest import make_settings
+
+
+@pytest.mark.parametrize("host", ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "::1"])
+def test_is_loopback_host_accepts_local(host: str) -> None:
+    assert is_loopback_host(host)
+
+
+@pytest.mark.parametrize("host", ["192.168.1.10", "10.0.0.1", "example.com", "0.0.0.0", ""])
+def test_is_loopback_host_rejects_non_local(host: str) -> None:
+    assert not is_loopback_host(host)
+
+
+def test_defaults_are_local() -> None:
+    settings = make_settings()
+    assert settings.ollama_base_url == "http://127.0.0.1:11434"
+    assert settings.approved_dirs == {}
+
+
+@pytest.mark.parametrize(
+    "url", ["http://localhost:11434/", "http://127.0.0.1:11434", "http://[::1]:11434"]
+)
+def test_loopback_ollama_urls_accepted(url: str) -> None:
+    settings = make_settings(ollama_base_url=url)
+    assert not settings.ollama_base_url.endswith("/")
+
+
+def test_remote_ollama_rejected_with_clear_message() -> None:
+    with pytest.raises(ValidationError, match="non-local host"):
+        make_settings(ollama_base_url="http://192.168.1.10:11434")
+
+
+def test_remote_ollama_allowed_only_with_explicit_flag() -> None:
+    settings = make_settings(ollama_base_url="http://gpu-box:11434", allow_remote_ollama=True)
+    assert settings.ollama_base_url == "http://gpu-box:11434"
+
+
+@pytest.mark.parametrize("url", ["ftp://127.0.0.1", "127.0.0.1:11434", "http://"])
+def test_malformed_ollama_url_rejected(url: str) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(ollama_base_url=url)
+
+
+def test_valid_approved_dirs(tmp_path: Path) -> None:
+    settings = make_settings(approved_dirs={"notes": tmp_path, "work_specs-2": tmp_path})
+    assert settings.approved_dirs["notes"] == tmp_path
+
+
+def test_relative_approved_dir_rejected() -> None:
+    with pytest.raises(ValidationError, match="absolute"):
+        make_settings(approved_dirs={"notes": Path("docs")})
+
+
+@pytest.mark.parametrize("raw", [r"\\server\share\docs", "//server/share/docs"])
+def test_network_approved_dir_rejected(raw: str) -> None:
+    with pytest.raises(ValidationError, match="network"):
+        make_settings(approved_dirs={"notes": Path(raw)})
+
+
+@pytest.mark.parametrize("dir_id", ["Notes", "my notes", "../x", "", "-x"])
+def test_invalid_directory_id_rejected(dir_id: str, tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="directory id"):
+        make_settings(approved_dirs={dir_id: tmp_path})
+
+
+def test_missing_approved_dirs_reported(tmp_path: Path) -> None:
+    missing = tmp_path / "unplugged"
+    settings = make_settings(approved_dirs={"ok": tmp_path, "gone": missing})
+    assert settings.missing_approved_dirs() == {"gone": missing}
+
+
+def test_reads_environment_variables(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    unicode_dir = tmp_path / "Tài liệu"
+    unicode_dir.mkdir()
+    monkeypatch.setenv(
+        "LOCALMIND_APPROVED_DIRS", '{"notes": "' + unicode_dir.as_posix() + '"}'
+    )
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11500")
+    monkeypatch.setenv("LOCALMIND_CHAT_MODEL", "llama3.1:8b")
+
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+
+    assert settings.approved_dirs["notes"] == unicode_dir
+    assert settings.ollama_base_url == "http://localhost:11500"
+    assert settings.chat_model == "llama3.1:8b"
+
+
+def test_remote_ollama_from_environment_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://203.0.113.5:11434")
+    with pytest.raises(ValidationError, match="LOCALMIND_ALLOW_REMOTE_OLLAMA"):
+        Settings(_env_file=None)  # type: ignore[call-arg]

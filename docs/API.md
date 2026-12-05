@@ -1,0 +1,189 @@
+# LocalMind — REST API Contract (v1)
+
+Base URL: `http://127.0.0.1:8000/api/v1` · Format: JSON (UTF-8) · Bound to loopback only.
+
+## Conventions
+
+- Requests with a body must send `Content-Type: application/json` (else `415`).
+- Optional header `X-LocalMind-Token: <token>` — required only if `LOCALMIND_API_TOKEN` is set (else `401`).
+- IDs are UUID4 strings. Timestamps are ISO-8601 UTC (`2026-12-05T08:30:00Z`).
+- List endpoints: `?limit=` (1–100, default 20) and `?offset=` (≥ 0, default 0).
+- Unknown fields in request bodies are rejected (`extra="forbid"`).
+
+### Error format
+
+```json
+{ "error": { "code": "VALIDATION_ERROR", "message": "message must not be empty", "details": {} } }
+```
+
+| HTTP | code | When |
+|------|------|------|
+| 400 | `VALIDATION_ERROR` | Body/query invalid |
+| 401 | `UNAUTHORIZED` | Token missing/wrong |
+| 403 | `PATH_NOT_ALLOWED` | Path outside approved dirs, bad extension, symlink escape |
+| 404 | `NOT_FOUND` | Resource id unknown |
+| 409 | `JOB_ALREADY_RUNNING` | Index job already running for that directory |
+| 413 | `PAYLOAD_TOO_LARGE` | Code/file over limit |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | Not JSON |
+| 503 | `LLM_UNAVAILABLE` | Ollama unreachable or model not installed |
+| 500 | `INTERNAL_ERROR` | Unexpected (no stack trace returned) |
+
+---
+
+## Health & Models
+
+### `GET /health`
+```json
+{ "status": "ok", "ollama": "up", "chat_model_available": true, "embed_model_available": true,
+  "indexed_documents": 42, "version": "0.1.0" }
+```
+`status` is `"degraded"` if Ollama is down (still HTTP 200).
+
+### `GET /models`
+```json
+{ "models": [ { "name": "qwen2.5:7b-instruct", "size_bytes": 4683087332 } ],
+  "default_chat_model": "qwen2.5:7b-instruct", "embed_model": "bge-m3" }
+```
+
+---
+
+## Chat & Document Q&A
+
+### `POST /chat`
+
+Request:
+
+| Field | Type | Rules |
+|-------|------|-------|
+| `message` | string | required, 1–8,000 chars after trim |
+| `mode` | `"chat"` \| `"rag"` | default `"chat"` |
+| `conversation_id` | uuid \| null | null → new conversation |
+| `model` | string \| null | must be an installed model; null → default |
+| `top_k` | int | 1–20, default 5 (rag only) |
+| `document_ids` | uuid[] \| null | ≤ 50 items; restrict retrieval (rag only) |
+
+```json
+{ "message": "Hợp đồng có điều khoản phạt chậm thanh toán không?", "mode": "rag",
+  "conversation_id": null, "top_k": 5 }
+```
+
+Response `200`:
+```json
+{
+  "conversation_id": "1d6c…",
+  "message_id": "a9f0…",
+  "answer": "Có. Hợp đồng quy định phạt 0,05%/ngày trên số tiền chậm thanh toán [1].",
+  "model": "qwen2.5:7b-instruct",
+  "grounded": true,
+  "citations": [
+    { "source_index": 1, "document_id": "7b2e…", "document_path": "D:/Docs/Notes/hop_dong.pdf",
+      "page": 4, "chunk_id": "7b2e…:12", "score": 0.82,
+      "snippet": "Bên B chịu phạt 0,05% mỗi ngày trên số tiền chậm thanh toán…" }
+  ],
+  "created_at": "2026-12-05T08:30:00Z"
+}
+```
+
+- `mode="chat"` → `citations: []`, `grounded: false`.
+- `mode="rag"` with no relevant chunks → `answer` is the fixed "not found" message, `grounded: false`, `citations: []`.
+
+---
+
+## Conversations
+
+### `GET /conversations?limit=20&offset=0`
+```json
+{ "items": [ { "id": "1d6c…", "title": "Hợp đồng có điều khoản phạt…", "message_count": 6,
+               "created_at": "…", "updated_at": "…" } ],
+  "total": 1 }
+```
+
+### `GET /conversations/{id}/messages`
+```json
+{ "conversation_id": "1d6c…",
+  "items": [ { "id": "…", "role": "user", "mode": "rag", "content": "…", "model": null,
+               "citations": [], "created_at": "…" } ] }
+```
+
+### `DELETE /conversations/{id}` → `204` (messages & citations cascade)
+
+---
+
+## Documents & Indexing
+
+### `GET /directories`
+Read-only list of approved directories from config (cannot be changed via API).
+```json
+{ "items": [ { "id": "notes", "path": "D:/Docs/Notes", "exists": true } ] }
+```
+
+### `POST /index/jobs`
+```json
+{ "directory_id": "notes", "force": false }
+```
+`force=true` re-embeds even unchanged files. Response `202`:
+```json
+{ "job_id": "c31a…", "status": "queued" }
+```
+Errors: `404` unknown directory_id, `409` job running.
+
+### `GET /index/jobs/{job_id}`
+```json
+{ "id": "c31a…", "directory_id": "notes", "status": "running",
+  "total_files": 120, "processed": 37, "indexed": 30, "skipped": 5, "failed": 2,
+  "error": null, "created_at": "…", "finished_at": null }
+```
+
+### `GET /documents?status=indexed&directory_id=notes&limit=20&offset=0`
+```json
+{ "items": [ { "id": "7b2e…", "path": "D:/Docs/Notes/hop_dong.pdf", "directory_id": "notes",
+               "file_type": "pdf", "size_bytes": 182233, "status": "indexed",
+               "chunk_count": 48, "error": null, "indexed_at": "…" } ],
+  "total": 1 }
+```
+`status` filter ∈ `indexed | failed | no_text | deleted`.
+
+### `DELETE /documents/{id}` → `204`
+Removes vectors and marks the record `deleted`. **Never deletes the file on disk.**
+
+---
+
+## Code Assistance
+
+### `POST /code/analyze`
+
+| Field | Type | Rules |
+|-------|------|-------|
+| `task` | `"explain"` \| `"review"` | required |
+| `code` | string \| null | ≤ 200 KB; exactly one of `code` / `file_path` |
+| `file_path` | string \| null | must pass PathGuard; extension in code allowlist (`.py .js .ts .java .cs .go .rs .sql .md …`) |
+| `language` | string \| null | ≤ 30 chars; auto-detected from extension if null |
+| `question` | string \| null | ≤ 2,000 chars, extra instruction |
+| `conversation_id` | uuid \| null | to save in a conversation |
+| `model` | string \| null | |
+
+Response `200` (`review`):
+```json
+{
+  "conversation_id": "…", "message_id": "…", "task": "review",
+  "summary": "Function works but has an SQL injection risk.",
+  "issues": [
+    { "severity": "high", "line": 14, "category": "security",
+      "description": "User input concatenated into SQL.",
+      "suggestion": "Use parameterized query: cursor.execute(sql, (name,))" }
+  ],
+  "raw_text": "…full model output…",
+  "structured": true
+}
+```
+For `explain`: `summary` holds the explanation, `issues: []`. If the model output
+cannot be parsed into issues, `structured: false` and the client shows `raw_text`.
+
+`severity` ∈ `low | medium | high`; `category` ∈ `bug | security | performance | readability | style`.
+
+---
+
+## Post-MVP (reserved, not implemented)
+
+- `POST /chat/stream` — Server-Sent Events token streaming.
+- `GET /documents/{id}/chunks` — inspect chunks for debugging retrieval.

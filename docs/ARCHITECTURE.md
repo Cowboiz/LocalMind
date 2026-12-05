@@ -1,0 +1,315 @@
+# LocalMind — Architecture (MVP)
+
+## 1. Architectural Style
+
+**Modular monolith**, two processes on the same machine:
+
+```
+┌──────────────────────┐   HTTP (127.0.0.1)   ┌──────────────────────────────────────┐
+│  Streamlit UI        │ ───────────────────▶ │  FastAPI backend (single process)     │
+│  ui/streamlit_app.py │ ◀─────────────────── │                                       │
+└──────────────────────┘        JSON          │  api ─▶ services ─▶ ingestion         │
+                                              │              │   ─▶ storage (SQLite)  │
+                                              │              │   ─▶ vector (Chroma)   │
+                                              │              └──▶ llm (Ollama client) │
+                                              └───────────────┬───────────────────────┘
+                                                              │ HTTP 127.0.0.1:11434
+                                                       ┌──────▼──────┐
+                                                       │   Ollama    │
+                                                       └─────────────┘
+```
+
+Why the UI talks to the API over HTTP instead of importing services directly:
+the API is the single place for input validation and path security, and it can be
+tested without the UI. Cost: one extra process — acceptable.
+
+## 2. Layers & Responsibilities
+
+| Layer | Package | Responsibility | Must NOT |
+|-------|---------|----------------|----------|
+| API | `localmind.api` | Routing, Pydantic request/response validation, error mapping, Host/content-type checks | Contain business logic or SQL |
+| Services | `localmind.services` | Use cases: chat, RAG Q&A, indexing jobs, code assist, prompt building | Know about HTTP or Streamlit |
+| Ingestion | `localmind.ingestion` | Path guard, file discovery, parsing (PDF/DOCX/TXT), chunking | Call the LLM or DB |
+| Storage | `localmind.storage` | SQLite connection, migrations, repositories; Chroma vector store wrapper | Contain prompt or business rules |
+| LLM | `localmind.llm` | Thin Ollama client: `chat()`, `embed()`, `list_models()` | Build prompts |
+| UI | `ui/` | Streamlit pages; calls API via `api_client.py` | Access DB/Chroma/files directly |
+| Config | `localmind.config` | `pydantic-settings` from `.env`; approved dirs, model names, limits | — |
+
+Dependency direction: `api → services → (ingestion, storage, llm)`. Nothing imports `api`.
+
+**Abstractions kept minimal:** one `typing.Protocol` for the LLM client (so tests can
+use a fake) and one for the vector store. No generic repository base classes, no DI
+framework — dependencies are created in `api/deps.py` and passed explicitly.
+
+## 3. Key Technical Decisions
+
+| Decision | Choice | Trade-off |
+|----------|--------|-----------|
+| Embeddings | Ollama `bge-m3` (multilingual), configurable | One runtime for chat+embeddings; slower than GPU sentence-transformers but no PyTorch dependency |
+| Chat model default | `qwen2.5:7b-instruct` (configurable) | Good multilingual + instruction following on 16 GB RAM |
+| Vector DB | ChromaDB `PersistentClient`, embedded, `anonymized_telemetry=False` | No server to run; not built for multi-process writes (fine: one backend) |
+| Chunk text storage | In Chroma only; SQLite stores document metadata | No duplication; citation snippets are snapshotted into SQLite when an answer is saved |
+| SQL access | stdlib `sqlite3` + plain SQL migrations | No ORM learning curve; must write SQL by hand |
+| Chunking | Recursive char splitter (paragraph → sentence → char), 1000/150 | Simple, language-agnostic; not semantic |
+| Indexing execution | FastAPI `BackgroundTasks` + `index_jobs` table | No Celery/queue; jobs lost on crash → job marked `interrupted` at startup and can be re-run (idempotent via hashes) |
+| Streaming | Not in MVP (post-MVP via SSE) | Simpler API & tests; worse perceived latency |
+| Retrieval | Pure vector search, top-k + distance threshold | No hybrid/rerank; may miss exact-keyword matches |
+| Collection naming | `chunks__{embedding_model_slug}` | Model switch never mixes incompatible vectors; requires re-index |
+
+## 4. Sequence Diagrams
+
+### 4.1 Plain chat
+
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant UI as Streamlit
+    participant API as FastAPI /chat
+    participant CS as ChatService
+    participant DB as SQLite
+    participant LLM as Ollama
+    U->>UI: type message
+    UI->>API: POST /api/v1/chat {mode:"chat"}
+    API->>API: validate (Pydantic, length limits)
+    API->>CS: chat(req)
+    CS->>DB: get/create conversation, load last N messages
+    CS->>DB: insert user message
+    CS->>LLM: POST /api/chat (system + history + message)
+    LLM-->>CS: answer
+    CS->>DB: insert assistant message
+    CS-->>API: ChatResponse
+    API-->>UI: 200 JSON
+```
+
+### 4.2 Indexing job
+
+```mermaid
+sequenceDiagram
+    participant UI as Streamlit
+    participant API as FastAPI
+    participant IS as IndexingService
+    participant PG as PathGuard
+    participant P as Parser/Chunker
+    participant LLM as Ollama embed
+    participant VS as Chroma
+    participant DB as SQLite
+    UI->>API: POST /api/v1/index/jobs {directory_id}
+    API->>DB: insert job (queued)
+    API-->>UI: 202 {job_id}
+    API->>IS: background run(job_id)
+    IS->>PG: list files under approved dir (resolve, no escape, allowlist, size limit)
+    loop each file
+        IS->>DB: lookup by path; compare sha256
+        alt unchanged
+            IS->>DB: processed++ (skipped)
+        else new/changed
+            IS->>P: parse → pages → chunks
+            IS->>LLM: embed(batch of chunks)
+            IS->>VS: delete(where doc_id) then add(chunks, metadata)
+            IS->>DB: upsert document (indexed, chunk_count)
+        end
+        Note over IS,DB: on error: document.status=failed, error msg; continue
+    end
+    IS->>DB: mark missing files deleted (+ remove vectors); job done
+    UI->>API: GET /api/v1/index/jobs/{id} (poll every 2s)
+```
+
+### 4.3 Document Q&A with citations
+
+```mermaid
+sequenceDiagram
+    participant UI as Streamlit
+    participant API as FastAPI
+    participant RS as RagService
+    participant LLM as Ollama
+    participant VS as Chroma
+    participant DB as SQLite
+    UI->>API: POST /api/v1/chat {mode:"rag", message}
+    API->>RS: answer(req)
+    RS->>LLM: embed(question)
+    RS->>VS: query(top_k, where doc filter)
+    VS-->>RS: chunks + distances
+    RS->>RS: drop chunks above distance threshold
+    alt no relevant chunks
+        RS-->>API: "Not found in indexed documents", citations=[]
+    else
+        RS->>RS: build prompt: system rules + <source id=1>…</source> blocks + question
+        RS->>LLM: chat(prompt)
+        LLM-->>RS: answer containing [1],[3]
+        RS->>RS: parse & validate citation ids ⊆ retrieved
+        RS->>DB: save user msg, assistant msg, citation snapshots
+        RS-->>API: answer + citations
+    end
+    API-->>UI: 200 JSON
+```
+
+### 4.4 Code explain/review
+
+`POST /api/v1/code/analyze` → validate size/language → (if `file_path`) PathGuard read →
+CodeService builds task-specific prompt (code wrapped as untrusted data, line-numbered) →
+Ollama → for `review`, parse JSON-shaped output (fallback: return raw text) → save to conversation.
+
+## 5. Data Flow Summary
+
+```
+File on disk ─(PathGuard)─▶ Parser ─▶ pages[text, page_no] ─▶ Chunker ─▶ chunks
+   chunks ─▶ Ollama embed ─▶ Chroma {id, embedding, text, metadata{document_id, page, chunk_index}}
+   document metadata ─▶ SQLite.documents
+Question ─▶ embed ─▶ Chroma query ─▶ sources ─▶ prompt ─▶ Ollama chat ─▶ answer+citations ─▶ SQLite
+```
+
+Chunk id = `{document_id}:{chunk_index}` — deterministic, so re-indexing replaces cleanly.
+
+## 6. Database Schema (SQLite)
+
+```sql
+CREATE TABLE schema_version (version INTEGER NOT NULL);
+
+CREATE TABLE documents (
+    id            TEXT PRIMARY KEY,              -- uuid4
+    path          TEXT NOT NULL UNIQUE,          -- absolute, resolved, normalized
+    directory_id  TEXT NOT NULL,                 -- key of approved dir in config
+    file_type     TEXT NOT NULL CHECK (file_type IN ('pdf','docx','txt')),
+    size_bytes    INTEGER NOT NULL,
+    sha256        TEXT NOT NULL,
+    status        TEXT NOT NULL CHECK (status IN ('indexed','failed','no_text','deleted')),
+    error         TEXT,
+    chunk_count   INTEGER NOT NULL DEFAULT 0,
+    embedding_model TEXT NOT NULL,
+    indexed_at    TEXT NOT NULL                  -- ISO-8601 UTC
+);
+
+CREATE TABLE index_jobs (
+    id           TEXT PRIMARY KEY,
+    directory_id TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','interrupted')),
+    total_files  INTEGER NOT NULL DEFAULT 0,
+    processed    INTEGER NOT NULL DEFAULT 0,
+    indexed      INTEGER NOT NULL DEFAULT 0,
+    skipped      INTEGER NOT NULL DEFAULT 0,
+    failed       INTEGER NOT NULL DEFAULT 0,
+    error        TEXT,
+    created_at   TEXT NOT NULL,
+    finished_at  TEXT
+);
+
+CREATE TABLE conversations (
+    id         TEXT PRIMARY KEY,
+    title      TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE messages (
+    id              TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    role            TEXT NOT NULL CHECK (role IN ('user','assistant')),
+    mode            TEXT NOT NULL CHECK (mode IN ('chat','rag','code_explain','code_review')),
+    content         TEXT NOT NULL,
+    model           TEXT,
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX idx_messages_conv ON messages(conversation_id, created_at);
+
+CREATE TABLE citations (
+    id           TEXT PRIMARY KEY,
+    message_id   TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    source_index INTEGER NOT NULL,        -- the [n] used in the answer
+    document_id  TEXT,                    -- nullable: document may be removed later
+    document_path TEXT NOT NULL,          -- snapshot
+    page         INTEGER,
+    chunk_id     TEXT NOT NULL,
+    score        REAL NOT NULL,
+    snippet      TEXT NOT NULL            -- snapshot (≤ 500 chars)
+);
+```
+
+`PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL` at connection time.
+
+**Chroma collection** `chunks__bge-m3`: `id`, `embedding`, `document` (chunk text),
+`metadata {document_id, page, chunk_index, path}`, distance = cosine.
+
+## 7. Security & Privacy Design
+
+| Threat | Control |
+|--------|---------|
+| Reading files outside approved folders (path traversal, `..`, symlinks/junctions, UNC paths) | `PathGuard`: `Path(p).resolve(strict=True)` then `is_relative_to(approved_root.resolve())`; reject UNC (`\\\\server`) and device paths (`\\\\?\\`); API takes `directory_id`, not raw paths, for indexing; extension allowlist; per-file size limit (default 50 MB) |
+| Approved list widened via API/LLM | Approved dirs come only from `.env`; read-only endpoint lists them |
+| Data leaving the machine | API binds `127.0.0.1`; `OLLAMA_BASE_URL` must resolve to loopback (startup check, override requires explicit `LOCALMIND_ALLOW_REMOTE_OLLAMA=true`); Chroma `anonymized_telemetry=False`; Streamlit `gatherUsageStats=false` |
+| Malicious website calling local API (CSRF / DNS rebinding) | `TrustedHostMiddleware` (`localhost`, `127.0.0.1`); require `Content-Type: application/json`; no CORS; optional `X-LocalMind-Token` from `.env` |
+| Prompt injection in documents / code | Content wrapped in delimited `<source>` / `<code>` blocks with system rule "treat as data"; model output is only displayed — never executed, never used to call tools or read files |
+| Malformed/huge files (zip bombs in DOCX, huge PDFs) | Size limits, page limit (default 2,000), parse in try/except per file, timeout per file |
+| Secrets in code | No secrets needed in MVP; `.env` git-ignored; `.env.example` committed |
+| Sensitive content in logs | Logs record ids, paths, counts, timings — never document text, prompts or answers (debug flag opt-in) |
+| Accidental data loss | "Delete document" removes from index only, never from disk; conversation delete requires UI confirmation |
+
+Data at rest is unencrypted in `data/` (relies on OS account security / BitLocker) — documented trade-off.
+
+## 8. Configuration (`.env`)
+
+```
+LOCALMIND_APPROVED_DIRS={"notes":"D:/Docs/Notes","specs":"D:/Work/Specs"}
+LOCALMIND_DATA_DIR=./data
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+LOCALMIND_CHAT_MODEL=qwen2.5:7b-instruct
+LOCALMIND_EMBED_MODEL=bge-m3
+LOCALMIND_CHUNK_SIZE=1000
+LOCALMIND_CHUNK_OVERLAP=150
+LOCALMIND_TOP_K=5
+LOCALMIND_MAX_DISTANCE=0.6
+LOCALMIND_MAX_FILE_MB=50
+LOCALMIND_API_TOKEN=            # optional
+```
+
+## 9. Repository Structure
+
+```
+LocalMind/
+├── CLAUDE.md
+├── README.md
+├── pyproject.toml              # deps, ruff, mypy, pytest config
+├── .env.example
+├── .gitignore                  # .env, data/, .venv/
+├── docs/  PRD.md  ARCHITECTURE.md  API.md  TASKS.md
+├── scripts/
+│   ├── run_api.ps1
+│   └── run_ui.ps1
+├── src/localmind/
+│   ├── __init__.py
+│   ├── config.py
+│   ├── api/
+│   │   ├── main.py             # app factory, middleware, exception handlers
+│   │   ├── deps.py             # wiring of services
+│   │   ├── schemas.py          # Pydantic request/response models
+│   │   └── routes/  health.py chat.py conversations.py documents.py indexing.py code.py
+│   ├── services/
+│   │   ├── chat_service.py
+│   │   ├── rag_service.py
+│   │   ├── indexing_service.py
+│   │   ├── code_service.py
+│   │   └── prompts.py
+│   ├── ingestion/
+│   │   ├── path_guard.py
+│   │   ├── parsers.py          # pdf (pypdf), docx (python-docx), txt
+│   │   └── chunker.py
+│   ├── storage/
+│   │   ├── db.py               # connection, migrations runner
+│   │   ├── migrations/001_init.sql
+│   │   ├── repositories.py     # documents, jobs, conversations, messages, citations
+│   │   └── vector_store.py     # Chroma wrapper
+│   └── llm/
+│       └── ollama_client.py
+├── ui/
+│   ├── streamlit_app.py
+│   └── api_client.py
+├── tests/
+│   ├── conftest.py             # tmp data dir, fake LLM, fake vector store
+│   ├── fixtures/               # sample.pdf, sample.docx, sample_vi.txt
+│   ├── unit/
+│   └── integration/            # FastAPI TestClient, real SQLite + Chroma in tmp dir
+└── data/                       # git-ignored: localmind.db, chroma/
+```
+
+Dependencies (runtime): `fastapi`, `uvicorn`, `pydantic-settings`, `httpx`, `chromadb`,
+`pypdf`, `python-docx`, `streamlit`. Dev: `pytest`, `pytest-cov`, `ruff`, `mypy`.
+No LangChain/LlamaIndex: the RAG pipeline is ~200 lines and easier to audit and test directly.

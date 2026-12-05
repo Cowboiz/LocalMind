@@ -1,0 +1,87 @@
+"""Application settings loaded from environment variables and the local .env file."""
+
+import ipaddress
+import re
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DIRECTORY_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True if the host name or IP address refers to this machine."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class Settings(BaseSettings):
+    """Runtime configuration. Approved directories can only be set here, never via the API."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="LOCALMIND_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        populate_by_name=True,
+    )
+
+    approved_dirs: dict[str, Path] = Field(default_factory=dict)
+    ollama_base_url: str = Field(
+        default="http://127.0.0.1:11434",
+        validation_alias=AliasChoices("OLLAMA_BASE_URL", "ollama_base_url"),
+    )
+    allow_remote_ollama: bool = False
+    chat_model: str = Field(default="qwen2.5:7b-instruct", min_length=1)
+    embed_model: str = Field(default="bge-m3", min_length=1)
+    ollama_timeout_seconds: float = Field(default=2.0, gt=0, le=60)
+
+    @field_validator("approved_dirs")
+    @classmethod
+    def validate_approved_dirs(cls, value: dict[str, Path]) -> dict[str, Path]:
+        for dir_id, path in value.items():
+            if not DIRECTORY_ID_PATTERN.match(dir_id):
+                raise ValueError(
+                    f"Invalid approved directory id {dir_id!r}: use lowercase letters, "
+                    "digits, '-' or '_' (max 64 chars)."
+                )
+            raw = str(path)
+            if raw.startswith(("\\\\", "//")):
+                raise ValueError(
+                    f"Approved directory {dir_id!r} must be a local path, "
+                    f"not a network/device path: {raw}"
+                )
+            if not path.is_absolute():
+                raise ValueError(
+                    f"Approved directory {dir_id!r} must be an absolute path: {raw}"
+                )
+        return value
+
+    @field_validator("ollama_base_url")
+    @classmethod
+    def validate_ollama_url_format(cls, value: str) -> str:
+        parts = urlsplit(value)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"OLLAMA_BASE_URL must be an http(s) URL with a host: {value!r}")
+        return value.rstrip("/")
+
+    @model_validator(mode="after")
+    def validate_ollama_is_local(self) -> "Settings":
+        host = urlsplit(self.ollama_base_url).hostname or ""
+        if not self.allow_remote_ollama and not is_loopback_host(host):
+            raise ValueError(
+                f"OLLAMA_BASE_URL points to a non-local host ({host!r}). LocalMind keeps "
+                "data on this machine by default. Use http://127.0.0.1:11434, or set "
+                "LOCALMIND_ALLOW_REMOTE_OLLAMA=true if you accept sending data to that host."
+            )
+        return self
+
+    def missing_approved_dirs(self) -> dict[str, Path]:
+        """Approved directories that do not currently exist (e.g. unplugged drive)."""
+        return {dir_id: p for dir_id, p in self.approved_dirs.items() if not p.is_dir()}
