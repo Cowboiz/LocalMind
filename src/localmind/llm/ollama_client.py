@@ -1,9 +1,12 @@
 """Thin client for the local Ollama HTTP API."""
 
+import re
 from dataclasses import dataclass
 from typing import Literal, Protocol, TypedDict
 
 import httpx
+
+THINK_BLOCK = re.compile(r"<think\b[^>]*>.*?(?:</think\s*>|\Z)", re.IGNORECASE | re.DOTALL)
 
 
 class LLMUnavailableError(Exception):
@@ -12,6 +15,10 @@ class LLMUnavailableError(Exception):
 
 class LLMTimeoutError(LLMUnavailableError):
     """Raised when Ollama does not respond within the configured timeout."""
+
+
+class ModelNotFoundError(LLMUnavailableError):
+    """Raised when a requested model is unavailable locally."""
 
 
 class ChatMessage(TypedDict):
@@ -84,19 +91,27 @@ class OllamaClient:
 
     def chat(self, model: str, messages: list[ChatMessage]) -> str:
         if _uses_cloud_tag(model):
-            raise LLMUnavailableError("Cloud models are unavailable.")
+            raise ModelNotFoundError("Cloud models are unavailable.")
         try:
             response = httpx.post(
                 f"{self._base_url}/api/chat",
-                json={"model": model, "messages": messages, "stream": False},
+                json={"model": model, "messages": messages, "stream": False, "think": False},
                 timeout=self._chat_timeout,
                 trust_env=False,
             )
+            if response.status_code == 404:
+                problem = response.json()
+                error = problem.get("error") if isinstance(problem, dict) else None
+                if isinstance(error, str):
+                    error = error.lower()
+                    if "model" in error and "not found" in error:
+                        raise ModelNotFoundError("Ollama could not find the model.")
             response.raise_for_status()
             payload = response.json()
             message = payload.get("message") if isinstance(payload, dict) else None
             answer = message.get("content") if isinstance(message, dict) else None
-            if not isinstance(answer, str) or not answer.strip():
+            answer = THINK_BLOCK.sub("", answer).strip() if isinstance(answer, str) else ""
+            if not answer:
                 raise ValueError("Ollama did not return an answer.")
             answer.encode("utf-8")
         except httpx.TimeoutException:

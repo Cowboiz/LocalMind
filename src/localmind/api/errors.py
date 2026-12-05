@@ -1,4 +1,4 @@
-"""Map all errors to the JSON error format defined in docs/API.md."""
+"""Map all errors to the JSON error format defined in docs/API_CONTRACT.md."""
 
 import logging
 from typing import Any
@@ -9,8 +9,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from localmind.api.schemas import ErrorBody, ErrorResponse
-from localmind.llm.ollama_client import LLMTimeoutError, LLMUnavailableError
-from localmind.services.chat_service import ModelNotInstalledError
+from localmind.llm.ollama_client import LLMTimeoutError, LLMUnavailableError, ModelNotFoundError
 from localmind.storage.repositories import ConversationNotFoundError
 
 logger = logging.getLogger(__name__)
@@ -24,6 +23,7 @@ HTTP_STATUS_CODES: dict[int, str] = {
     409: "CONFLICT",
     413: "PAYLOAD_TOO_LARGE",
     415: "UNSUPPORTED_MEDIA_TYPE",
+    501: "NOT_IMPLEMENTED",
     503: "SERVICE_UNAVAILABLE",
 }
 
@@ -57,12 +57,18 @@ async def _validation_exception_handler(_: Request, exc: Exception) -> JSONRespo
 
 async def _llm_exception_handler(_: Request, exc: Exception) -> JSONResponse:
     if isinstance(exc, LLMTimeoutError):
-        message = "Ollama timed out. Retry or increase the configured Ollama timeout."
-    elif isinstance(exc, ModelNotInstalledError):
-        message = "Install the requested model in Ollama or select another installed model."
-    else:
-        message = "Ollama could not complete the request. Check that it is running and retry."
-    return error_response(503, "LLM_UNAVAILABLE", message)
+        return error_response(
+            504, "LLM_TIMEOUT", "Ollama timed out. Retry or increase the configured Ollama timeout."
+        )
+    if isinstance(exc, ModelNotFoundError):
+        return error_response(
+            400, "MODEL_NOT_FOUND", "Install the requested Ollama model or select another model."
+        )
+    return error_response(
+        503,
+        "LLM_UNAVAILABLE",
+        "Check that Ollama is running and the configured model is installed, then retry.",
+    )
 
 
 async def _conversation_not_found_handler(_: Request, _exc: Exception) -> JSONResponse:

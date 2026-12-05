@@ -1,3 +1,5 @@
+import logging
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -5,11 +7,18 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from localmind.llm.ollama_client import ChatMessage, LLMTimeoutError, LLMUnavailableError
+from localmind.llm.ollama_client import (
+    ChatMessage,
+    LLMTimeoutError,
+    LLMUnavailableError,
+    ModelInfo,
+    ModelNotFoundError,
+)
+from localmind.storage.db import connect
+from localmind.storage.repositories import ConversationRepository
 from tests.conftest import FakeLLMClient, make_client
 
 CHAT = "/api/v1/chat"
-CONVERSATIONS = "/api/v1/conversations"
 MODELS = "/api/v1/models"
 DEFAULT_MODEL = "qwen2.5:7b-instruct"
 
@@ -24,6 +33,7 @@ def test_chat_and_conversation_lifecycle_across_restarts(tmp_path: Path) -> None
         assert set(first) == {
             "conversation_id",
             "message_id",
+            "mode",
             "answer",
             "model",
             "grounded",
@@ -32,6 +42,7 @@ def test_chat_and_conversation_lifecycle_across_restarts(tmp_path: Path) -> None
         }
         assert first["model"] == DEFAULT_MODEL
         assert first["answer"] == "Answer 1"
+        assert first["mode"] == "chat"
         assert first["grounded"] is False
         assert first["citations"] == []
         assert datetime.fromisoformat(first["created_at"]).tzinfo == UTC
@@ -52,40 +63,16 @@ def test_chat_and_conversation_lifecycle_across_restarts(tmp_path: Path) -> None
             {"role": "assistant", "content": "Answer 1"},
             {"role": "user", "content": "Again"},
         ]
-        history_url = f"{CONVERSATIONS}/{conversation_id}/messages"
-        history = client.get(history_url).json()
-        assert history["conversation_id"] == conversation_id
-        items = history["items"]
-        assert [item["role"] for item in items] == ["user", "assistant", "user", "assistant"]
-        assert [item["model"] for item in items] == [None, DEFAULT_MODEL, None, "second"]
-        assert items[1]["id"] == first["message_id"]
-        assert items[3]["id"] == followup.json()["message_id"]
-        assert all(item["mode"] == "chat" and item["citations"] == [] for item in items)
-
-        assert client.get(CONVERSATIONS).json() == {
-            "items": [
-                {
-                    "id": conversation_id,
-                    "title": "Xin chào",
-                    "message_count": 4,
-                    "created_at": first["created_at"],
-                    "updated_at": followup.json()["created_at"],
-                }
-            ],
-            "total": 1,
-        }
-        deleted = client.delete(f"{CONVERSATIONS}/{conversation_id}")
-        assert deleted.status_code == 204
-        assert deleted.content == b""
-        assert client.get(CONVERSATIONS).json() == {"items": [], "total": 0}
-        assert client.get(history_url).status_code == 404
-        assert client.delete(f"{CONVERSATIONS}/{conversation_id}").status_code == 404
-        assert (
-            client.post(
-                CHAT, json={"message": "Again", "conversation_id": conversation_id}
-            ).status_code
-            == 404
+        items = ConversationRepository(tmp_path / "localmind.db").recent_messages(
+            conversation_id, 4
         )
+        assert [item.role for item in items] == ["user", "assistant", "user", "assistant"]
+        assert [item.model for item in items] == [None, DEFAULT_MODEL, None, "second"]
+        assert items[1].id == first["message_id"]
+        assert items[3].id == followup.json()["message_id"]
+        unseen = client.post(CHAT, json={"message": "Again", "conversation_id": str(uuid4())})
+        assert unseen.status_code == 404
+        assert unseen.json()["error"]["code"] == "NOT_FOUND"
         assert len(llm.chat_calls) == 2
 
 
@@ -98,12 +85,12 @@ def test_chat_and_conversation_lifecycle_across_restarts(tmp_path: Path) -> None
         {"message": "x" * 8001},
         {"message": 42},
         {"message": "hello", "mode": "unknown"},
-        {"message": "hello", "mode": "rag"},
         {"message": "hello", "model": "  "},
+        {"message": "hello", "model": "a" * 101},
+        {"message": "hello", "model": "model?private-value"},
         {"message": "hello", "conversation_id": "private-value"},
-        {"message": "hello", "top_k": 0},
-        {"message": "hello", "top_k": "5"},
-        {"message": "hello", "document_ids": [str(uuid4())] * 51},
+        {"message": "hello", "top_k": 5},
+        {"message": "hello", "document_ids": []},
         {"message": "hello", "private-field": "private-value"},
     ],
 )
@@ -132,7 +119,7 @@ def test_json_content_type_and_message_length_boundary() -> None:
     assert llm.chat_calls[0][1][-1]["content"] == message
 
 
-def test_models_and_conversation_pagination() -> None:
+def test_models() -> None:
     with make_client(FakeLLMClient(models=[DEFAULT_MODEL, "bge-m3:latest"])) as client:
         assert client.get(MODELS).json() == {
             "models": [
@@ -142,38 +129,44 @@ def test_models_and_conversation_pagination() -> None:
             "default_chat_model": DEFAULT_MODEL,
             "embed_model": "bge-m3",
         }
-        for title in ("First", "Second", "Third"):
-            assert client.post(CHAT, json={"message": title}).status_code == 200
-        page = client.get(CONVERSATIONS, params={"limit": 1, "offset": 1}).json()
-        assert page["total"] == 3
-        assert [item["title"] for item in page["items"]] == ["Second"]
-        assert client.get(CONVERSATIONS, params={"limit": 101}).status_code == 400
-        assert client.get(CONVERSATIONS, params={"offset": -1}).status_code == 400
-        assert client.get(f"{CONVERSATIONS}/wrong/messages").status_code == 400
 
 
-def test_chat_and_history_enforce_configured_local_token() -> None:
+def test_chat_and_models_enforce_configured_local_token() -> None:
     llm = FakeLLMClient(models=[DEFAULT_MODEL])
     token = uuid4().hex
     with make_client(llm, api_token=token) as client:
         assert client.post(CHAT, json={"message": "Hello"}).status_code == 401
-        denied = client.get(CONVERSATIONS, headers={"X-LocalMind-Token": "wrong-token"})
+        denied = client.get(MODELS, headers={"X-LocalMind-Token": "wrong-token"})
         assert denied.status_code == 401
         assert denied.json()["error"]["code"] == "UNAUTHORIZED"
         assert "wrong-token" not in denied.text
         assert token not in denied.text
         headers = {"X-LocalMind-Token": token}
         assert client.post(CHAT, json={"message": "Hello"}, headers=headers).status_code == 200
-        assert client.get(CONVERSATIONS, headers=headers).status_code == 200
+        assert client.get(MODELS, headers=headers).status_code == 200
 
 
-def test_missing_or_unreachable_model_returns_503() -> None:
-    with make_client(FakeLLMClient(models=[DEFAULT_MODEL])) as client:
-        response = client.post(CHAT, json={"message": "Hello", "model": "missing:latest"})
-        assert response.status_code == 503
-        assert response.json()["error"]["code"] == "LLM_UNAVAILABLE"
-        assert "Install" in response.json()["error"]["message"]
-        assert client.get(CONVERSATIONS).json() == {"items": [], "total": 0}
+def test_valid_rag_request_is_not_implemented() -> None:
+    llm = FakeLLMClient(models=[DEFAULT_MODEL])
+    with make_client(llm) as client:
+        response = client.post(CHAT, json={"message": "Hello", "mode": "rag"})
+        assert response.status_code == 501
+        assert response.json()["error"]["code"] == "NOT_IMPLEMENTED"
+    assert llm.chat_calls == []
+
+
+def test_missing_requested_and_default_models_have_distinct_errors() -> None:
+    with make_client(FakeLLMClient()) as client:
+        requested = client.post(CHAT, json={"message": "Hello", "model": "missing:latest"})
+        assert requested.status_code == 400
+        assert requested.json()["error"]["code"] == "MODEL_NOT_FOUND"
+        assert "Install" in requested.json()["error"]["message"]
+        default = client.post(CHAT, json={"message": "Hello"})
+        assert default.status_code == 503
+        assert default.json()["error"]["code"] == "LLM_UNAVAILABLE"
+
+
+def test_unreachable_ollama_returns_503() -> None:
     with make_client(FakeLLMClient(available=False)) as client:
         for response in (client.get(MODELS), client.post(CHAT, json={"message": "Hello"})):
             assert response.status_code == 503
@@ -181,11 +174,33 @@ def test_missing_or_unreachable_model_returns_503() -> None:
             assert "running" in response.json()["error"]["message"]
 
 
+def test_model_discovery_timeout_returns_504() -> None:
+    class SlowLLM(FakeLLMClient):
+        def list_models(self) -> list[ModelInfo]:
+            raise LLMTimeoutError("private-provider-body")
+
+    with make_client(SlowLLM()) as client:
+        response = client.get(MODELS)
+        assert response.status_code == 504
+        assert response.json()["error"]["code"] == "LLM_TIMEOUT"
+        assert "private-" not in response.text
+
+
 @pytest.mark.parametrize(
-    ("error_type", "hint"), [(LLMTimeoutError, "timed out"), (LLMUnavailableError, "running")]
+    ("error_type", "status", "code", "hint"),
+    [
+        (LLMTimeoutError, 504, "LLM_TIMEOUT", "timed out"),
+        (LLMUnavailableError, 503, "LLM_UNAVAILABLE", "running"),
+        (ModelNotFoundError, 503, "LLM_UNAVAILABLE", "installed"),
+    ],
 )
 def test_provider_failure_does_not_save_private_prompt(
-    error_type: type[LLMUnavailableError], hint: str, caplog: pytest.LogCaptureFixture
+    error_type: type[LLMUnavailableError],
+    status: int,
+    code: str,
+    hint: str,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
 ) -> None:
     class FailingLLM(FakeLLMClient):
         def chat(self, model: str, messages: list[ChatMessage]) -> str:
@@ -193,19 +208,24 @@ def test_provider_failure_does_not_save_private_prompt(
                 raise error_type("private-provider-body")
             return super().chat(model, messages)
 
-    with make_client(FailingLLM(models=[DEFAULT_MODEL])) as client:
+    caplog.set_level(logging.INFO, logger="localmind.services.chat_service")
+    with make_client(FailingLLM(models=[DEFAULT_MODEL]), data_dir=tmp_path) as client:
         first = client.post(CHAT, json={"message": "private-prompt"})
-        assert client.get(CONVERSATIONS).json() == {"items": [], "total": 0}
         successful = client.post(CHAT, json={"message": "Hello"}).json()
         conversation_id = successful["conversation_id"]
         followup = client.post(
             CHAT, json={"message": "private-prompt", "conversation_id": conversation_id}
         )
         for response in (first, followup):
-            assert response.status_code == 503
-            assert response.json()["error"]["code"] == "LLM_UNAVAILABLE"
+            assert response.status_code == status
+            assert response.json()["error"]["code"] == code
             assert hint in response.json()["error"]["message"]
             assert "private-" not in response.text
-        history = client.get(f"{CONVERSATIONS}/{conversation_id}/messages").json()
-        assert [message["content"] for message in history["items"]] == ["Hello", "Answer 1"]
+        repository = ConversationRepository(tmp_path / "localmind.db")
+        history = repository.recent_messages(conversation_id, 10)
+        assert [message.content for message in history] == ["Hello", "Answer 1"]
+        with closing(connect(tmp_path / "localmind.db")) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM conversations").fetchone()[0] == 1
+    assert "Chat stored" in caplog.text
+    assert "Hello" not in caplog.text
     assert "private-" not in caplog.text

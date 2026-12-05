@@ -1,62 +1,83 @@
 """Generate local chat replies and store successful turns."""
 
+import logging
 from dataclasses import dataclass
+from time import perf_counter
 
 from localmind.llm.ollama_client import (
     ChatMessage,
     LLMClient,
     LLMUnavailableError,
+    ModelNotFoundError,
     model_is_available,
 )
-from localmind.storage.repositories import ChatTurn, ConversationRepository
+from localmind.services.prompts import build_chat_messages
+from localmind.storage.repositories import ChatExchange, ConversationRepository
 
-HISTORY_LIMIT = 10
 TITLE_LIMIT = 60
-SYSTEM_PROMPT = "You are LocalMind, a helpful assistant. Respond in the user's language."
-
-
-class ModelNotInstalledError(LLMUnavailableError):
-    """The requested model is absent from the local Ollama installation."""
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class ChatResult:
-    turn: ChatTurn
+    exchange: ChatExchange
     answer: str
     model: str
 
 
-def conversation_title(message: str) -> str:
-    title = " ".join(message.split())
-    if len(title) > TITLE_LIMIT:
-        return title[: TITLE_LIMIT - 1].rstrip() + "…"
-    return title
-
-
 class ChatService:
     def __init__(
-        self, repository: ConversationRepository, llm: LLMClient, default_model: str
+        self,
+        repository: ConversationRepository,
+        llm: LLMClient,
+        default_model: str,
+        *,
+        history_max_messages: int,
+        history_max_chars: int,
     ) -> None:
         self._repository = repository
         self._llm = llm
         self._default_model = default_model
+        self._history_max_messages = history_max_messages
+        self._history_max_chars = history_max_chars
 
-    def chat(self, message: str, conversation_id: str | None, model: str | None) -> ChatResult:
-        messages: list[ChatMessage] = [{"role": "system", "content": SYSTEM_PROMPT}]
-        if conversation_id is not None:
-            history = self._repository.messages(conversation_id, limit=HISTORY_LIMIT)
-            messages.extend({"role": item.role, "content": item.content} for item in history)
-        messages.append({"role": "user", "content": message})
+    def _history(self, conversation_id: str) -> list[ChatMessage]:
+        recent = self._repository.recent_messages(conversation_id, self._history_max_messages)
+        history: list[ChatMessage] = []
+        remaining = self._history_max_chars
+        for item in reversed(recent):
+            remaining -= len(item.content)
+            if remaining < 0:
+                break
+            history.append({"role": item.role, "content": item.content})
+        history.reverse()
+        return history
 
+    def send(self, message: str, conversation_id: str | None, model: str | None) -> ChatResult:
+        started = perf_counter()
+        history = [] if conversation_id is None else self._history(conversation_id)
+        messages = build_chat_messages(history, message)
         selected_model = self._default_model if model is None else model
-        if not model_is_available(selected_model, self._llm.list_models()):
-            raise ModelNotInstalledError
-        answer = self._llm.chat(selected_model, messages)
-        turn = self._repository.save_turn(
+        try:
+            if not model_is_available(selected_model, self._llm.list_models()):
+                raise ModelNotFoundError
+            answer = self._llm.chat(selected_model, messages)
+        except ModelNotFoundError:
+            if model is None:
+                raise LLMUnavailableError("The configured Ollama model is unavailable.") from None
+            raise
+        exchange = self._repository.save_exchange(
             conversation_id=conversation_id,
-            title=conversation_title(message),
-            prompt=message,
-            answer=answer,
+            title=message[:TITLE_LIMIT],
+            user_msg=message,
+            assistant_msg=answer,
             model=selected_model,
+            mode="chat",
         )
-        return ChatResult(turn, answer, selected_model)
+        logger.info(
+            "Chat stored conversation_id=%s message_id=%s duration_ms=%.0f",
+            exchange.conversation_id,
+            exchange.message_id,
+            (perf_counter() - started) * 1000,
+        )
+        return ChatResult(exchange, answer, selected_model)

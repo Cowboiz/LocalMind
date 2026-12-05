@@ -21,6 +21,24 @@ def test_defaults_are_local() -> None:
     settings = make_settings()
     assert settings.ollama_base_url == "http://127.0.0.1:11434"
     assert settings.approved_dirs == {}
+    assert settings.data_dir == Path("data")
+    assert settings.ollama_chat_timeout_seconds == 120
+    assert settings.history_max_messages == 10
+    assert settings.history_max_chars == 12000
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ollama_chat_timeout_seconds", 0),
+        ("ollama_chat_timeout_seconds", float("inf")),
+        ("history_max_messages", 0),
+        ("history_max_chars", -1),
+    ],
+)
+def test_chat_setting_bounds(name: str, value: int | float) -> None:
+    with pytest.raises(ValidationError, match=name):
+        make_settings(**{name: value})
 
 
 @pytest.mark.parametrize(
@@ -78,9 +96,7 @@ def test_missing_approved_dirs_reported(tmp_path: Path) -> None:
 def test_reads_environment_variables(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     unicode_dir = tmp_path / "Tài liệu"
     unicode_dir.mkdir()
-    monkeypatch.setenv(
-        "LOCALMIND_APPROVED_DIRS", '{"notes": "' + unicode_dir.as_posix() + '"}'
-    )
+    monkeypatch.setenv("LOCALMIND_APPROVED_DIRS", '{"notes": "' + unicode_dir.as_posix() + '"}')
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11500")
     monkeypatch.setenv("LOCALMIND_CHAT_MODEL", "llama3.1:8b")
 

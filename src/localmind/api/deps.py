@@ -5,7 +5,6 @@ from fastapi import Request
 from localmind.config import Settings
 from localmind.llm.ollama_client import LLMClient
 from localmind.services.chat_service import ChatService
-from localmind.storage.repositories import ConversationRepository
 
 
 def get_settings(request: Request) -> Settings:
@@ -21,8 +20,3 @@ def get_llm_client(request: Request) -> LLMClient:
 def get_chat_service(request: Request) -> ChatService:
     service: ChatService = request.app.state.chat_service
     return service
-
-
-def get_conversations(request: Request) -> ConversationRepository:
-    repository: ConversationRepository = request.app.state.conversations
-    return repository

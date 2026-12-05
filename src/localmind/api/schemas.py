@@ -4,6 +4,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import UUID4, BaseModel, ConfigDict, Field, StringConstraints
 
+MODEL_NAME_PATTERN = r"^[\w.\-:/]+$"
+
 
 class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"]
@@ -19,9 +21,9 @@ class ChatRequest(BaseModel):
     message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8000)]
     mode: Literal["chat", "rag"] = "chat"
     conversation_id: UUID4 | None = None
-    model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None = None
-    top_k: int = Field(default=5, strict=True, ge=1, le=20)
-    document_ids: list[UUID4] | None = Field(default=None, max_length=50)
+    model: Annotated[str, StringConstraints(max_length=100, pattern=MODEL_NAME_PATTERN)] | None = (
+        None
+    )
 
 
 class CitationResponse(BaseModel):
@@ -37,6 +39,7 @@ class CitationResponse(BaseModel):
 class ChatResponse(BaseModel):
     conversation_id: str
     message_id: str
+    mode: Literal["chat"] = "chat"
     answer: str
     model: str
     grounded: Literal[False] = False
@@ -53,38 +56,6 @@ class ModelsResponse(BaseModel):
     models: list[ModelResponse]
     default_chat_model: str
     embed_model: str
-
-
-class ConversationResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: str
-    title: str
-    message_count: int
-    created_at: str
-    updated_at: str
-
-
-class ConversationsResponse(BaseModel):
-    items: list[ConversationResponse]
-    total: int
-
-
-class MessageResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: str
-    role: Literal["user", "assistant"]
-    mode: Literal["chat", "rag", "code_explain", "code_review"]
-    content: str
-    model: str | None
-    citations: list[CitationResponse] = Field(default_factory=list)
-    created_at: str
-
-
-class MessagesResponse(BaseModel):
-    conversation_id: str
-    items: list[MessageResponse]
 
 
 class ErrorBody(BaseModel):

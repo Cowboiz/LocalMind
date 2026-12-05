@@ -16,15 +16,15 @@ def chat(
     request: ChatRequest, service: Annotated[ChatService, Depends(get_chat_service)]
 ) -> ChatResponse:
     if request.mode == "rag":
-        raise HTTPException(status_code=400, detail="RAG mode is unavailable.")
+        raise HTTPException(status_code=501, detail="RAG mode is unavailable.")
     conversation_id = str(request.conversation_id) if request.conversation_id is not None else None
-    result = service.chat(request.message, conversation_id, request.model)
+    result = service.send(request.message, conversation_id, request.model)
     return ChatResponse(
-        conversation_id=result.turn.conversation_id,
-        message_id=result.turn.message_id,
+        conversation_id=result.exchange.conversation_id,
+        message_id=result.exchange.message_id,
         answer=result.answer,
         model=result.model,
-        created_at=result.turn.created_at,
+        created_at=result.exchange.created_at,
     )
 
 

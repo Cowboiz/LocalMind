@@ -9,6 +9,7 @@ from localmind.llm.ollama_client import (
     LLMTimeoutError,
     LLMUnavailableError,
     ModelInfo,
+    ModelNotFoundError,
     OllamaClient,
     model_is_available,
 )
@@ -98,11 +99,13 @@ def test_chat_uses_local_nonstreaming_endpoint(monkeypatch: pytest.MonkeyPatch) 
 
     def post(url: str, *, json: dict[str, Any], timeout: float, trust_env: bool) -> httpx.Response:
         assert url == "http://127.0.0.1:11434/api/chat"
-        assert json == {"model": "local", "messages": messages, "stream": False}
+        assert json == {"model": "local", "messages": messages, "stream": False, "think": False}
         assert timeout == 120
         assert trust_env is False
         return httpx.Response(
-            200, json={"message": {"content": "Chào bạn"}}, request=httpx.Request("POST", url)
+            200,
+            json={"message": {"content": "<think>private\nreasoning</think>Chào bạn"}},
+            request=httpx.Request("POST", url),
         )
 
     monkeypatch.setattr(ollama_client.httpx, "post", post)
@@ -133,9 +136,11 @@ def test_chat_transport_errors_are_redacted(
     "response",
     [
         httpx.Response(404, json={"error": "private provider details"}),
+        httpx.Response(500, json={"error": "private provider details"}),
         httpx.Response(200, text="private invalid JSON"),
         httpx.Response(200, json={"message": {"content": ["private"]}}),
         httpx.Response(200, json={"message": {"content": "  "}}),
+        httpx.Response(200, json={"message": {"content": "<think>private</think>"}}),
     ],
 )
 def test_chat_rejects_bad_provider_responses(
@@ -158,3 +163,17 @@ def test_chat_rejects_cloud_model_before_sending_prompt(monkeypatch: pytest.Monk
     monkeypatch.setattr(ollama_client.httpx, "post", post)
     with pytest.raises(LLMUnavailableError, match="Cloud models"):
         OllamaClient("http://127.0.0.1:11434", 1).chat("example:cloud", [])
+
+
+def test_chat_classifies_ollama_model_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={"error": "model 'private-model' not found"},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(ollama_client.httpx, "post", post)
+    with pytest.raises(ModelNotFoundError) as caught:
+        OllamaClient("http://127.0.0.1:11434", 1).chat("local", [])
+    assert "private-model" not in str(caught.value)

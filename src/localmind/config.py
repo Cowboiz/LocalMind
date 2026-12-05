@@ -42,7 +42,9 @@ class Settings(BaseSettings):
     chat_model: str = Field(default="qwen2.5:7b-instruct", min_length=1)
     embed_model: str = Field(default="bge-m3", min_length=1)
     ollama_timeout_seconds: float = Field(default=2.0, gt=0, le=60)
-    ollama_chat_timeout_seconds: float = Field(default=120.0, gt=0)
+    ollama_chat_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
+    history_max_messages: int = Field(default=10, gt=0, le=2**63 - 1)
+    history_max_chars: int = Field(default=12000, gt=0)
     data_dir: Path = Path("data")
     api_token: SecretStr = SecretStr("")
 
