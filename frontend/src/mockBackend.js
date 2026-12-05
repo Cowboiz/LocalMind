@@ -243,8 +243,6 @@ export class MockBackend {
       "mode",
       "conversation_id",
       "model",
-      "top_k",
-      "document_ids",
     ]);
     for (const key of Object.keys(payload || {})) {
       if (!allowedKeys.has(key)) {
@@ -264,12 +262,19 @@ export class MockBackend {
       );
     }
 
-    // Deterministic hook for QA / automated testing of 503 LLM_UNAVAILABLE error state
+    // Deterministic hooks for QA / automated testing of error codes per docs/API_CONTRACT.md
     if (trimmed === "/simulate-ollama-down") {
       throw this._makeApiError(
         503,
         "LLM_UNAVAILABLE",
         "Ollama is unreachable at 127.0.0.1:11434. Start Ollama and retry."
+      );
+    }
+    if (trimmed === "/simulate-timeout") {
+      throw this._makeApiError(
+        504,
+        "LLM_TIMEOUT",
+        "Ollama did not answer within LOCALMIND_OLLAMA_CHAT_TIMEOUT_SECONDS (120s)."
       );
     }
 
@@ -280,11 +285,11 @@ export class MockBackend {
 
     const selectedModel = payload.model || DEFAULT_MOCK_MODELS.default_chat_model;
     const knownModels = new Set(DEFAULT_MOCK_MODELS.models.map((m) => m.name));
-    if (!knownModels.has(selectedModel)) {
+    if (payload.model && !knownModels.has(selectedModel)) {
       throw this._makeApiError(
-        503,
-        "LLM_UNAVAILABLE",
-        `Model '${selectedModel}' is not installed. Run: ollama pull ${selectedModel}`
+        400,
+        "MODEL_NOT_FOUND",
+        `Model '${selectedModel}' is not installed in Ollama.`
       );
     }
 
@@ -344,6 +349,7 @@ export class MockBackend {
     return {
       conversation_id: conversationId,
       message_id: assistantMessageId,
+      mode,
       answer: reply.answer,
       model: selectedModel,
       grounded: reply.grounded,

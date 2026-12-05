@@ -1,0 +1,11 @@
+{
+  "name": "localmind-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "LocalMind local-first chat & RAG frontend (zero external dependencies)",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test tests/api.test.mjs tests/store_and_format.test.mjs tests/ui_markup_and_proxy.test.mjs"
+  }
+}

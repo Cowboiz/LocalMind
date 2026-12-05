@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LocalMind — Private Local AI Assistant</title>
+    <link rel="stylesheet" href="./src/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- Mobile backdrop when sidebar drawer is open -->
+      <div
+        id="sidebar-backdrop"
+        class="sidebar-backdrop"
+        hidden
+        aria-hidden="true"
+      ></div>
+
+      <!-- Sidebar: Brand, System Status, Conversation History, Connection Settings -->
+      <aside id="sidebar" class="sidebar" aria-label="Conversation history and status">
+        <div class="sidebar-header">
+          <div class="brand-row">
+            <div class="brand-mark" aria-hidden="true">LM</div>
+            <div class="brand-text">
+              <h1 class="brand-title">LocalMind</h1>
+              <span class="privacy-pill" title="Bound to loopback 127.0.0.1 — no cloud telemetry">
+                127.0.0.1 · Local-only
+              </span>
+            </div>
+            <button
+              id="close-sidebar-btn"
+              type="button"
+              class="icon-btn mobile-only"
+              aria-label="Close sidebar"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div id="status-strip" class="status-strip" aria-live="polite">
+            <span class="status-dot status-loading"></span>
+            <span class="status-label">Checking local runtime…</span>
+          </div>
+
+          <button id="new-chat-btn" type="button" class="primary-btn full-width">
+            + New Conversation
+          </button>
+        </div>
+
+        <div class="sidebar-section-label">
+          <span>Conversations</span>
+          <span id="conv-count-badge" class="count-badge">0</span>
+        </div>
+
+        <nav
+          id="conversation-list"
+          class="conversation-list"
+          aria-label="Saved conversations"
+        ></nav>
+
+        <div class="sidebar-footer">
+          <button
+            id="toggle-settings-btn"
+            type="button"
+            class="settings-toggle-btn"
+            aria-expanded="false"
+            aria-controls="settings-panel"
+          >
+            <span>Connection Settings</span>
+            <span id="settings-chevron" aria-hidden="true">▾</span>
+          </button>
+
+          <div id="settings-panel" class="settings-panel" hidden>
+            <label class="field-label" for="connection-mode-select">Backend Source</label>
+            <select id="connection-mode-select" class="select-input">
+              <option value="auto">Auto (Live API → Mock fallback)</option>
+              <option value="mock">Mock Responses Only</option>
+              <option value="live">Live API Only (127.0.0.1:8000)</option>
+            </select>
+
+            <label class="field-label" for="api-token-input">
+              X-LocalMind-Token <span class="muted">(optional)</span>
+            </label>
+            <input
+              id="api-token-input"
+              type="password"
+              class="text-input"
+              placeholder="Leave blank if unset in .env"
+              autocomplete="off"
+            />
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Chat Area -->
+      <main class="chat-workspace">
+        <header class="workspace-header">
+          <div class="header-left">
+            <button
+              id="open-sidebar-btn"
+              type="button"
+              class="icon-btn mobile-only"
+              aria-label="Open conversations sidebar"
+            >
+              ☰
+            </button>
+            <div class="active-title-group">
+              <h2 id="active-conversation-title" class="workspace-title">New Conversation</h2>
+              <span id="mock-banner-pill" class="mock-pill" hidden>Mock Mode</span>
+            </div>
+          </div>
+
+          <div class="header-controls">
+            <div class="mode-segmented" role="group" aria-label="Assistant mode">
+              <button
+                id="mode-chat-btn"
+                type="button"
+                class="segment-btn is-active"
+                aria-pressed="true"
+              >
+                Chat
+              </button>
+              <button
+                id="mode-rag-btn"
+                type="button"
+                class="segment-btn"
+                aria-pressed="false"
+              >
+                Document Q&amp;A
+              </button>
+            </div>
+
+            <div class="model-picker-wrap">
+              <label for="model-select" class="sr-only">Ollama Model</label>
+              <select id="model-select" class="select-input model-select" aria-label="Ollama model">
+                <option value="qwen2.5:7b-instruct">qwen2.5:7b-instruct</option>
+              </select>
+            </div>
+          </div>
+        </header>
+
+        <!-- Degraded Health Warning Banner (shown when /health reports status === "degraded") -->
+        <div id="degraded-banner" class="degraded-banner" role="status" hidden>
+          <span id="degraded-banner-text">
+            Ollama is currently unreachable or a configured default model is missing. Start Ollama (`ollama serve`) or pull the model (`ollama pull &lt;model&gt;`).
+          </span>
+        </div>
+
+        <!-- Actionable Error Alert Banner -->
+        <div id="error-banner" class="error-banner" role="alert" hidden>
+          <div class="error-content">
+            <div class="error-title-row">
+              <strong id="error-title">Request failed</strong>
+              <code id="error-code" class="error-code-badge">ERROR</code>
+            </div>
+            <p id="error-message" class="error-message-text"></p>
+          </div>
+          <div class="error-actions">
+            <button id="error-retry-btn" type="button" class="secondary-btn" hidden>Retry</button>
+            <button
+              id="error-dismiss-btn"
+              type="button"
+              class="icon-btn"
+              aria-label="Dismiss error"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+
+        <!-- Scrollable Message Viewport (Empty State / Skeleton / Conversation Messages) -->
+        <section
+          id="message-viewport"
+          class="message-viewport"
+          role="log"
+          aria-live="polite"
+          aria-label="Conversation messages"
+        ></section>
+
+        <!-- Message Input Composer -->
+        <footer class="composer-area">
+          <form id="composer-form" class="composer-form" novalidate>
+            <div class="composer-box">
+              <label for="message-input" class="sr-only">Message LocalMind</label>
+              <textarea
+                id="message-input"
+                class="composer-textarea"
+                rows="1"
+                placeholder="Ask LocalMind anything locally… (Enter to send, Shift+Enter for new line)"
+              ></textarea>
+
+              <div class="composer-toolbar">
+                <div class="composer-hints">
+                  <span id="composer-mode-hint" class="composer-hint-badge">Mode: Plain Chat</span>
+                  <span id="char-counter" class="char-counter">0 / 8,000</span>
+                </div>
+
+                <button id="send-btn" type="submit" class="send-btn">
+                  <span id="send-btn-label">Send</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </footer>
+      </main>
+    </div>
+
+    <script type="module" src="./src/app.js"></script>
+  </body>
+</html>

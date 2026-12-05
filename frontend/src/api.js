@@ -1,15 +1,21 @@
 /**
- * LocalMind REST API v1 Client (docs/API.md).
+ * LocalMind REST API v1 Client (docs/API_CONTRACT.md).
  *
  * Strictly enforces:
  * - Content-Type: application/json on requests with a body
  * - Optional X-LocalMind-Token header
- * - Exact request schemas (extra="forbid" compatibility)
- * - Structured error parsing ({ error: { code, message, details } })
- * - Automatic fallback to MockBackend when in "auto" mode and backend/M1 routes are unavailable
+ * - Per-call timeouts: 130s for POST /chat, 10s for all other endpoints (ARCHITECTURE.md §4.1a)
+ * - Exact CHAT request schema { message, mode, conversation_id, model } (extra="forbid" safe)
+ * - Structured error parsing into LocalMindApiError(status, code, message, details)
+ * - Clients branch strictly on `error.code` (never `error.message`)
+ * - Smart capability-aware fallback to MockBackend when backend or specific M1b/M4 routes are not ready
  */
 
 import { MockBackend } from "./mockBackend.js";
+
+export const CHAT_TIMEOUT_MS = 130_000;
+export const DEFAULT_TIMEOUT_MS = 10_000;
+const MODEL_NAME_REGEX = /^[\w.\-:/]+$/;
 
 export class LocalMindApiError extends Error {
   /**
@@ -36,11 +42,35 @@ export function formatActionableError(error) {
 
   switch (error.code) {
     case "LLM_UNAVAILABLE":
-    case "SERVICE_UNAVAILABLE":
       return {
         code: error.code,
         title: "Local LLM unavailable",
-        message: `${error.message} Make sure Ollama is running locally (127.0.0.1:11434) and the selected model is pulled via \`ollama pull <model>\`.`,
+        message: `${error.message} Ensure Ollama is running on 127.0.0.1:11434 and the configured default model is pulled (\`ollama pull <model>\`).`,
+      };
+    case "LLM_TIMEOUT":
+      return {
+        code: error.code,
+        title: "Model generation timed out",
+        message: `${error.message} Try a shorter prompt or a smaller local model, then click Retry.`,
+      };
+    case "MODEL_NOT_FOUND":
+      return {
+        code: error.code,
+        title: "Selected model is not installed",
+        message: `${error.message} Pull it locally with \`ollama pull <model>\` or pick an installed model.`,
+      };
+    case "NOT_IMPLEMENTED":
+      return {
+        code: error.code,
+        title: "Feature not available on backend yet",
+        message: `${error.message} Switch to Plain Chat mode, or switch Backend Source to Mock Responses to preview Document Q&A.`,
+      };
+    case "NOT_FOUND":
+      return {
+        code: error.code,
+        title: "Conversation not found",
+        message:
+          "This conversation no longer exists on the server. Start a new conversation to continue.",
       };
     case "UNAUTHORIZED":
       return {
@@ -53,20 +83,16 @@ export function formatActionableError(error) {
       return {
         code: error.code,
         title: "Invalid request",
-        message: error.message || "Please check your message length (1–8,000 characters) and parameters.",
+        message:
+          error.message ||
+          "Please check your message length (1–8,000 characters after trim) and model selection.",
       };
-    case "PAYLOAD_TOO_LARGE":
-      return {
-        code: error.code,
-        title: "Input exceeds size limit",
-        message: error.message || "The submitted content exceeds the maximum allowed size.",
-      };
-    case "NETWORK_ERROR":
+    case "API_UNREACHABLE":
       return {
         code: error.code,
         title: "Cannot reach LocalMind API",
         message:
-          "Could not connect to the FastAPI backend at 127.0.0.1:8000. Start `scripts\\run_api.ps1` or switch Connection Mode to Auto / Mock.",
+          "Could not connect to the FastAPI backend at 127.0.0.1:8000. Start `scripts\\run_api.ps1` or switch Backend Source to Auto / Mock.",
       };
     default:
       return {
@@ -84,7 +110,9 @@ export class LocalMindApiClient {
    *   connectionMode?: "auto" | "mock" | "live",
    *   token?: string,
    *   fetchImpl?: typeof fetch,
-   *   mockBackend?: MockBackend
+   *   mockBackend?: MockBackend,
+   *   chatTimeoutMs?: number,
+   *   defaultTimeoutMs?: number
    * }} options
    */
   constructor(options = {}) {
@@ -93,7 +121,11 @@ export class LocalMindApiClient {
     this.token = options.token || "";
     this.fetchImpl = options.fetchImpl || globalThis.fetch?.bind(globalThis);
     this.mockBackend = options.mockBackend || new MockBackend();
+    this.chatTimeoutMs = options.chatTimeoutMs ?? CHAT_TIMEOUT_MS;
+    this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+
     this.usingMockFallback = this.connectionMode === "mock";
+    this.usingConversationsFallback = this.connectionMode === "mock";
     this.fallbackReason = this.connectionMode === "mock" ? "Mock mode selected" : null;
   }
 
@@ -101,13 +133,11 @@ export class LocalMindApiClient {
     this.connectionMode = mode;
     if (mode === "mock") {
       this.usingMockFallback = true;
+      this.usingConversationsFallback = true;
       this.fallbackReason = "Mock mode selected";
-    } else if (mode === "live") {
-      this.usingMockFallback = false;
-      this.fallbackReason = null;
     } else {
-      // Reset fallback probe when switching back to auto
       this.usingMockFallback = false;
+      this.usingConversationsFallback = false;
       this.fallbackReason = null;
     }
   }
@@ -130,31 +160,44 @@ export class LocalMindApiClient {
     return headers;
   }
 
-  async _request(path, { method = "GET", body = undefined } = {}) {
+  async _request(path, { method = "GET", body = undefined, timeoutMs = this.defaultTimeoutMs } = {}) {
     if (!this.fetchImpl) {
       throw new LocalMindApiError({
         status: 0,
-        code: "NETWORK_ERROR",
+        code: "API_UNREACHABLE",
         message: "Fetch API is unavailable in this environment.",
         isNetworkError: true,
       });
     }
 
     const hasBody = body !== undefined;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
     let response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method,
         headers: this._headers(hasBody),
         body: hasBody ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
       });
     } catch (err) {
+      if (err?.name === "AbortError") {
+        throw new LocalMindApiError({
+          status: 504,
+          code: "LLM_TIMEOUT",
+          message: `Request timed out after ${Math.round(timeoutMs / 1000)}s.`,
+        });
+      }
       throw new LocalMindApiError({
         status: 0,
-        code: "NETWORK_ERROR",
+        code: "API_UNREACHABLE",
         message: err?.message || "Network connection failed.",
         isNetworkError: true,
       });
+    } finally {
+      clearTimeout(timer);
     }
 
     if (response.status === 204) {
@@ -176,7 +219,7 @@ export class LocalMindApiClient {
       if (response.status === 502 && parsed?.error?.code === "BACKEND_UNREACHABLE") {
         throw new LocalMindApiError({
           status: 502,
-          code: "NETWORK_ERROR",
+          code: "API_UNREACHABLE",
           message: parsed.error.message || "LocalMind API backend is not running.",
           details: parsed.error.details || {},
           isNetworkError: true,
@@ -195,47 +238,21 @@ export class LocalMindApiClient {
     return parsed;
   }
 
-  _shouldFallbackOnEndpointError(err) {
+  _shouldFallbackChatOrModels(err) {
     if (this.connectionMode !== "auto") {
       return false;
     }
     if (!(err instanceof LocalMindApiError)) {
       return false;
     }
-    // Fallback if backend is unreachable OR endpoint is not yet implemented in M0 (404 NOT_FOUND)
+    // Fallback if backend is unreachable OR core chat/models route is not mounted yet (404 on M0)
     return err.isNetworkError || err.status === 404;
   }
 
   _activateMockFallback(reason) {
     this.usingMockFallback = true;
+    this.usingConversationsFallback = true;
     this.fallbackReason = reason;
-  }
-
-  async _withFallback(liveFn, mockFn, endpointLabel) {
-    if (this.connectionMode === "mock" || (this.connectionMode === "auto" && this.usingMockFallback)) {
-      try {
-        return await mockFn();
-      } catch (mockErr) {
-        throw this._normalizeMockError(mockErr);
-      }
-    }
-
-    try {
-      return await liveFn();
-    } catch (err) {
-      if (this._shouldFallbackOnEndpointError(err)) {
-        const reason = err.isNetworkError
-          ? "Backend API unreachable — using local mock responses"
-          : `Backend ${endpointLabel} not implemented yet (M0) — using local mock responses`;
-        this._activateMockFallback(reason);
-        try {
-          return await mockFn();
-        } catch (mockErr) {
-          throw this._normalizeMockError(mockErr);
-        }
-      }
-      throw err;
-    }
   }
 
   _normalizeMockError(err) {
@@ -255,7 +272,7 @@ export class LocalMindApiClient {
       return this.mockBackend.health();
     }
     try {
-      return await this._request("/health");
+      return await this._request("/health", { timeoutMs: this.defaultTimeoutMs });
     } catch (err) {
       if (this.connectionMode === "auto" && err instanceof LocalMindApiError && err.isNetworkError) {
         this._activateMockFallback("Backend API unreachable — using local mock responses");
@@ -266,36 +283,57 @@ export class LocalMindApiClient {
   }
 
   async listModels() {
-    return this._withFallback(
-      () => this._request("/models"),
-      () => this.mockBackend.listModels(),
-      "GET /models"
-    );
-  }
-
-  async listDocuments({ status = "indexed", limit = 50, offset = 0 } = {}) {
-    const params = new URLSearchParams();
-    if (status) params.set("status", status);
-    params.set("limit", String(limit));
-    params.set("offset", String(offset));
-
-    return this._withFallback(
-      () => this._request(`/documents?${params.toString()}`),
-      () => this.mockBackend.listDocuments({ status, limit, offset }),
-      "GET /documents"
-    );
+    if (this.connectionMode === "mock" || (this.connectionMode === "auto" && this.usingMockFallback)) {
+      return this.mockBackend.listModels();
+    }
+    try {
+      return await this._request("/models", { timeoutMs: this.defaultTimeoutMs });
+    } catch (err) {
+      if (this._shouldFallbackChatOrModels(err)) {
+        const reason = err.isNetworkError
+          ? "Backend API unreachable — using local mock responses"
+          : "Backend GET /models not mounted yet (M0) — using local mock responses";
+        this._activateMockFallback(reason);
+        return this.mockBackend.listModels();
+      }
+      throw err;
+    }
   }
 
   async listConversations({ limit = 20, offset = 0 } = {}) {
+    if (
+      this.connectionMode === "mock" ||
+      (this.connectionMode === "auto" && (this.usingMockFallback || this.usingConversationsFallback))
+    ) {
+      return this.usingMockFallback
+        ? this.mockBackend.listConversations({ limit, offset })
+        : { items: [], total: 0 };
+    }
+
     const params = new URLSearchParams({
       limit: String(limit),
       offset: String(offset),
     });
-    return this._withFallback(
-      () => this._request(`/conversations?${params.toString()}`),
-      () => this.mockBackend.listConversations({ limit, offset }),
-      "GET /conversations"
-    );
+
+    try {
+      return await this._request(`/conversations?${params.toString()}`, {
+        timeoutMs: this.defaultTimeoutMs,
+      });
+    } catch (err) {
+      if (this.connectionMode === "auto" && err instanceof LocalMindApiError) {
+        if (err.isNetworkError) {
+          this._activateMockFallback("Backend API unreachable — using local mock responses");
+          return this.mockBackend.listConversations({ limit, offset });
+        }
+        if (err.status === 404) {
+          // M1 live backend is running, while M1b /conversations endpoint is not mounted yet.
+          // Keep live /chat and /models active!
+          this.usingConversationsFallback = true;
+          return { items: [], total: 0 };
+        }
+      }
+      throw err;
+    }
   }
 
   async getConversationMessages(conversationId) {
@@ -306,8 +344,9 @@ export class LocalMindApiClient {
         throw this._normalizeMockError(err);
       }
     }
-    // Note: on a live backend, 404 for a specific conversation ID is a real NOT_FOUND unless the route itself isn't mounted.
-    return this._request(`/conversations/${encodeURIComponent(conversationId)}/messages`);
+    return this._request(`/conversations/${encodeURIComponent(conversationId)}/messages`, {
+      timeoutMs: this.defaultTimeoutMs,
+    });
   }
 
   async deleteConversation(conversationId) {
@@ -321,20 +360,19 @@ export class LocalMindApiClient {
     }
     await this._request(`/conversations/${encodeURIComponent(conversationId)}`, {
       method: "DELETE",
+      timeoutMs: this.defaultTimeoutMs,
     });
   }
 
   /**
-   * Sends a chat or RAG request strictly conforming to POST /api/v1/chat (docs/API.md).
-   * Only approved fields are included so Pydantic `extra="forbid"` never rejects valid calls.
+   * Sends a chat or RAG request strictly conforming to POST /api/v1/chat (docs/API_CONTRACT.md).
+   * Only { message, mode, conversation_id, model } are sent so Pydantic `extra="forbid"` never fails.
    *
    * @param {{
    *   message: string,
    *   mode?: "chat" | "rag",
    *   conversationId?: string | null,
-   *   model?: string | null,
-   *   topK?: number,
-   *   documentIds?: string[] | null
+   *   model?: string | null
    * }} input
    */
   async sendChat(input) {
@@ -356,28 +394,54 @@ export class LocalMindApiClient {
       });
     }
 
-    /** @type {Record<string, unknown>} */
+    const model = input.model ? String(input.model).trim() : null;
+    if (model && (model.length > 100 || !MODEL_NAME_REGEX.test(model))) {
+      throw new LocalMindApiError({
+        status: 400,
+        code: "VALIDATION_ERROR",
+        message: "Invalid model identifier.",
+      });
+    }
+
     const body = {
       message: trimmed,
       mode,
       conversation_id: input.conversationId ?? null,
-      model: input.model ?? null,
+      model,
     };
 
-    if (mode === "rag") {
-      const topK = Number(input.topK ?? 5);
-      body.top_k = Math.min(20, Math.max(1, Number.isFinite(topK) ? Math.trunc(topK) : 5));
-      if (Array.isArray(input.documentIds) && input.documentIds.length > 0) {
-        body.document_ids = input.documentIds.slice(0, 50);
-      } else {
-        body.document_ids = null;
+    if (this.connectionMode === "mock" || (this.connectionMode === "auto" && this.usingMockFallback)) {
+      try {
+        return await this.mockBackend.sendChat(body);
+      } catch (mockErr) {
+        throw this._normalizeMockError(mockErr);
       }
     }
 
-    return this._withFallback(
-      () => this._request("/chat", { method: "POST", body }),
-      () => this.mockBackend.sendChat(body),
-      "POST /chat"
-    );
+    try {
+      return await this._request("/chat", {
+        method: "POST",
+        body,
+        timeoutMs: this.chatTimeoutMs,
+      });
+    } catch (err) {
+      // Fall back to mock on unreachable backend or unmounted POST /chat (404 when conversationId is null)
+      if (
+        this.connectionMode === "auto" &&
+        err instanceof LocalMindApiError &&
+        (err.isNetworkError || (err.status === 404 && !body.conversation_id))
+      ) {
+        const reason = err.isNetworkError
+          ? "Backend API unreachable — using local mock responses"
+          : "Backend POST /chat not mounted yet (M0) — using local mock responses";
+        this._activateMockFallback(reason);
+        try {
+          return await this.mockBackend.sendChat(body);
+        } catch (mockErr) {
+          throw this._normalizeMockError(mockErr);
+        }
+      }
+      throw err;
+    }
   }
 }
