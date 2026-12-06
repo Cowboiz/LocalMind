@@ -1,7 +1,6 @@
 # Python
 __pycache__/
 *.pyc
-.pytest_cache/
 *.py[cod]
 *.egg-info/
 .venv/
@@ -23,7 +22,6 @@ htmlcov/
 *.key
 credentials.json
 secrets.json
-data/
 
 # Claude Code local state
 .claude/worktrees/
@@ -38,12 +36,23 @@ CLAUDE.local.md
 node_modules/
 dist/
 
-# Local data - adjust to actual project structure
-data/private
-uploads/
-storage/
-vector_store/
+# Runtime data at the repository root only (LOCALMIND_DATA_DIR defaults to ./data).
+# Leading "/" anchors each rule to the root so packages such as
+# src/localmind/storage/ are never ignored.
+/data/
+/uploads/
+/storage/
+/vector_store/
+
+# SQLite databases and their WAL/SHM side files, wherever they are created
 *.sqlite3
+*.sqlite
+*.db
+*.db-wal
+*.db-shm
+
+# Pytest temp dirs created inside a sandboxed worktree (--basetemp)
+.pytest_tmp/
 
 # IDE and OS
 .DS_Store

@@ -47,6 +47,16 @@ Workspace: D:\LocalMind-Antigravity
 
 Branch: agent/antigravity-frontend
 
+### Project facts (keep in sync with docs/ARCHITECTURE.md)
+
+- Stack: FastAPI + SQLite (`src/localmind`), Ollama on 127.0.0.1, Vanilla JS frontend in `frontend/`
+  (no build, no npm dependencies). The legacy Streamlit UI was removed in M1.5.1.
+- Local Ollama: CUDA crashes on this machine; run `scripts\run_ollama_vulkan.ps1` (docs/ARCHITECTURE.md §11).
+- Integration branch: `feature/<milestone>` (currently `feature/chat-m1`). Proposed canonical
+  stable branch: `main` (not yet created on the remote; `master` is a stale local branch).
+- Tests: backend `.venv\Scripts\python.exe -m pytest`; frontend `cd frontend; npm test`.
+- Shared docs: docs/PRD.md, docs/ARCHITECTURE.md, docs/API_CONTRACT.md, docs/TASKS.md.
+
 ## 3. Available MCP Tools
 
 Use the localmind-agents MCP server:
@@ -57,6 +67,13 @@ Use the localmind-agents MCP server:
 - run_parallel: execute independent backend and frontend tasks concurrently.
 
 Do not claim to have delegated a task unless you actually called the corresponding MCP tool.
+
+Worker results carry a `status`: only `completed` means an answer was produced (still verify the
+Git diff and re-run tests). `empty_output`, `permission_denied`, `unavailable`, `failed`,
+`timeout`, `busy` and `error` are failures — report them and, where appropriate, do the work
+directly. Antigravity is **unavailable for autonomous implementation** (headless runs deny every
+shell command; re-verified 2026-12-06). Claude Code is the frontend fallback; do not re-dispatch
+Antigravity until its CLI permission model changes. See docs/ARCHITECTURE.md §10.
 
 ## 4. Dynamic Task Routing
 

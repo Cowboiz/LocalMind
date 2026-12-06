@@ -1,12 +1,11 @@
 """Thin client for the local Ollama HTTP API."""
 
-import re
 from dataclasses import dataclass
 from typing import Literal, Protocol, TypedDict
 
 import httpx
 
-THINK_BLOCK = re.compile(r"<think\b[^>]*>.*?(?:</think\s*>|\Z)", re.IGNORECASE | re.DOTALL)
+from localmind.llm.normalize import normalize_model_output
 
 
 class LLMUnavailableError(Exception):
@@ -68,6 +67,8 @@ class OllamaClient:
             )
             response.raise_for_status()
             payload = response.json()
+        except (httpx.ConnectTimeout, httpx.ConnectError):
+            raise LLMUnavailableError("Cannot reach Ollama. Is Ollama running?") from None
         except httpx.TimeoutException:
             raise LLMTimeoutError("Ollama timed out listing models.") from None
         except (httpx.HTTPError, httpx.InvalidURL, ValueError):
@@ -108,12 +109,18 @@ class OllamaClient:
                         raise ModelNotFoundError("Ollama could not find the model.")
             response.raise_for_status()
             payload = response.json()
+            if isinstance(payload, dict) and payload.get("done") is False:
+                raise LLMUnavailableError("The model returned an incomplete answer.")
             message = payload.get("message") if isinstance(payload, dict) else None
-            answer = message.get("content") if isinstance(message, dict) else None
-            answer = THINK_BLOCK.sub("", answer).strip() if isinstance(answer, str) else ""
-            if not answer:
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, str):
                 raise ValueError("Ollama did not return an answer.")
+            answer = normalize_model_output(content, model)
+            if not answer:
+                raise LLMUnavailableError("The model returned no final answer.")
             answer.encode("utf-8")
+        except (httpx.ConnectTimeout, httpx.ConnectError):
+            raise LLMUnavailableError("Cannot reach Ollama. Is Ollama running?") from None
         except httpx.TimeoutException:
             raise LLMTimeoutError("Ollama timed out generating an answer.") from None
         except (httpx.HTTPError, httpx.InvalidURL, ValueError):

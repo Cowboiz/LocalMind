@@ -13,6 +13,7 @@ from localmind.llm.ollama_client import (
     OllamaClient,
     model_is_available,
 )
+from tests.conftest import make_client
 
 INSTALLED = [ModelInfo("qwen2.5:7b-instruct", 1), ModelInfo("bge-m3:latest", 1)]
 
@@ -50,14 +51,19 @@ def test_list_models_parses_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     assert models == [ModelInfo("bge-m3:latest", 1200)]
 
 
-def test_list_models_connection_error(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_list_models_connection_error(
+    monkeypatch: pytest.MonkeyPatch, failure: type[httpx.HTTPError]
+) -> None:
     def refuse(url: str, timeout: float, *, trust_env: bool) -> httpx.Response:
-        raise httpx.ConnectError("refused")
+        raise failure("refused")
 
     monkeypatch.setattr(ollama_client.httpx, "get", refuse)
 
-    with pytest.raises(LLMUnavailableError, match="Is Ollama running"):
+    with pytest.raises(LLMUnavailableError) as caught:
         OllamaClient("http://127.0.0.1:11434", 1.0).list_models()
+    assert type(caught.value) is LLMUnavailableError
+    assert str(caught.value) == "Cannot reach Ollama. Is Ollama running?"
 
 
 @pytest.mark.parametrize(
@@ -104,7 +110,13 @@ def test_chat_uses_local_nonstreaming_endpoint(monkeypatch: pytest.MonkeyPatch) 
         assert trust_env is False
         return httpx.Response(
             200,
-            json={"message": {"content": "<think>private\nreasoning</think>Chào bạn"}},
+            json={
+                "done": True,
+                "message": {
+                    "content": "<think>private\nreasoning</think>Chào bạn",
+                    "thinking": "Private structured reasoning.",
+                },
+            },
             request=httpx.Request("POST", url),
         )
 
@@ -115,13 +127,18 @@ def test_chat_uses_local_nonstreaming_endpoint(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.parametrize(
-    ("failure", "expected"),
-    [(httpx.ConnectError, LLMUnavailableError), (httpx.ReadTimeout, LLMTimeoutError)],
+    ("failure", "expected", "message"),
+    [
+        (httpx.ConnectError, LLMUnavailableError, "Cannot reach Ollama. Is Ollama running?"),
+        (httpx.ConnectTimeout, LLMUnavailableError, "Cannot reach Ollama. Is Ollama running?"),
+        (httpx.ReadTimeout, LLMTimeoutError, "Ollama timed out generating an answer."),
+    ],
 )
 def test_chat_transport_errors_are_redacted(
     monkeypatch: pytest.MonkeyPatch,
     failure: type[httpx.HTTPError],
     expected: type[LLMUnavailableError],
+    message: str,
 ) -> None:
     def post(*args: Any, **kwargs: Any) -> httpx.Response:
         raise failure("private provider details")
@@ -129,7 +146,23 @@ def test_chat_transport_errors_are_redacted(
     monkeypatch.setattr(ollama_client.httpx, "post", post)
     with pytest.raises(expected) as caught:
         OllamaClient("http://127.0.0.1:11434", 1).chat("local", [])
-    assert "private" not in str(caught.value)
+    assert type(caught.value) is expected
+    assert str(caught.value) == message
+
+
+def test_chat_api_returns_503_on_ollama_connect_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {"models": [{"name": "local:latest", "size": 1}]}
+    monkeypatch.setattr(ollama_client.httpx, "get", _fake_get(httpx.Response(200, json=payload)))
+
+    def post(*args: Any, **kwargs: Any) -> httpx.Response:
+        raise httpx.ConnectTimeout("private provider details")
+
+    monkeypatch.setattr(ollama_client.httpx, "post", post)
+    with make_client(OllamaClient("http://127.0.0.1:11434", 1.0), chat_model="local") as client:
+        response = client.post("/api/v1/chat", json={"message": "Hello"})
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "LLM_UNAVAILABLE"
 
 
 @pytest.mark.parametrize(
@@ -139,8 +172,6 @@ def test_chat_transport_errors_are_redacted(
         httpx.Response(500, json={"error": "private provider details"}),
         httpx.Response(200, text="private invalid JSON"),
         httpx.Response(200, json={"message": {"content": ["private"]}}),
-        httpx.Response(200, json={"message": {"content": "  "}}),
-        httpx.Response(200, json={"message": {"content": "<think>private</think>"}}),
     ],
 )
 def test_chat_rejects_bad_provider_responses(
@@ -153,7 +184,32 @@ def test_chat_rejects_bad_provider_responses(
     monkeypatch.setattr(ollama_client.httpx, "post", post)
     with pytest.raises(LLMUnavailableError) as caught:
         OllamaClient("http://127.0.0.1:11434", 1).chat("local", [])
-    assert "private" not in str(caught.value)
+    assert str(caught.value) == "Ollama could not generate an answer."
+
+
+@pytest.mark.parametrize(
+    ("content", "done", "error_message"),
+    [
+        ("  ", True, "The model returned no final answer."),
+        ("<think>private</think>", True, "The model returned no final answer."),
+        ("Partial answer", False, "The model returned an incomplete answer."),
+    ],
+)
+def test_chat_rejects_empty_or_incomplete_answers(
+    monkeypatch: pytest.MonkeyPatch, content: str, done: bool, error_message: str
+) -> None:
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"message": {"content": content, "thinking": "private"}, "done": done},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(ollama_client.httpx, "post", post)
+    with pytest.raises(LLMUnavailableError) as caught:
+        OllamaClient("http://127.0.0.1:11434", 1).chat("local", [])
+    assert type(caught.value) is LLMUnavailableError
+    assert str(caught.value) == error_message
 
 
 def test_chat_rejects_cloud_model_before_sending_prompt(monkeypatch: pytest.MonkeyPatch) -> None:

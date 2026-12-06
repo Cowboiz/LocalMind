@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 
 from localmind.llm.ollama_client import (
@@ -13,6 +14,7 @@ from localmind.llm.ollama_client import (
     LLMUnavailableError,
     ModelInfo,
     ModelNotFoundError,
+    OllamaClient,
 )
 from localmind.storage.db import connect
 from localmind.storage.repositories import ConversationRepository
@@ -21,6 +23,62 @@ from tests.conftest import FakeLLMClient, make_client
 CHAT = "/api/v1/chat"
 MODELS = "/api/v1/models"
 DEFAULT_MODEL = "qwen2.5:7b-instruct"
+
+
+@pytest.mark.parametrize("final_answer", ["LOCALMIND_OK", ""])
+def test_chat_normalizes_ollama_output_before_persisting(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    final_answer: str,
+) -> None:
+    model = "qwen3:4b"
+
+    def get(url: str, **kwargs: Any) -> httpx.Response:
+        return httpx.Response(
+            200, json={"models": [{"name": model, "size": 1}]}, request=httpx.Request("GET", url)
+        )
+
+    def post(url: str, *, json: dict[str, Any], **kwargs: Any) -> httpx.Response:
+        assert json["model"] == model
+        assert json["stream"] is json["think"] is False
+        return httpx.Response(
+            200,
+            json={
+                "done": True,
+                "message": {
+                    "content": f"private reasoning prose\n</think>\n{final_answer}",
+                    "thinking": "private structured reasoning",
+                },
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx, "get", get)
+    monkeypatch.setattr(httpx, "post", post)
+    caplog.set_level(logging.INFO)
+    llm = OllamaClient("http://127.0.0.1:11434", 1.0)
+    with make_client(llm, data_dir=tmp_path, chat_model=model) as client:
+        response = client.post(CHAT, json={"message": "Hello"})
+
+    with closing(connect(tmp_path / "localmind.db")) as connection:
+        if final_answer:
+            assert response.status_code == 200
+            body = response.json()
+            assert body["answer"] == "LOCALMIND_OK"
+            stored = connection.execute(
+                "SELECT id, content FROM messages WHERE role = 'assistant'"
+            ).fetchall()
+            assert [tuple(row) for row in stored] == [(body["message_id"], "LOCALMIND_OK")]
+        else:
+            assert response.status_code == 503
+            assert response.json()["error"]["code"] == "LLM_UNAVAILABLE"
+            assert connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+            assert connection.execute("SELECT COUNT(*) FROM conversations").fetchone()[0] == 0
+    assert "private reasoning prose" not in response.text
+    assert "private structured reasoning" not in response.text
+    assert "private" not in caplog.text
+    assert "LOCALMIND_OK" not in caplog.text
 
 
 def test_chat_and_conversation_lifecycle_across_restarts(tmp_path: Path) -> None:

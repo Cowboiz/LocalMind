@@ -25,6 +25,20 @@ def test_defaults_are_local() -> None:
     assert settings.ollama_chat_timeout_seconds == 120
     assert settings.history_max_messages == 10
     assert settings.history_max_chars == 12000
+    assert settings.max_request_bytes == 262144
+    assert settings.api_token.get_secret_value() == ""
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_request_size_limit_requires_positive_bytes(value: int) -> None:
+    with pytest.raises(ValidationError, match="max_request_bytes"):
+        make_settings(max_request_bytes=value)
+
+
+@pytest.mark.parametrize("token", [" ", "\t\n"])
+def test_whitespace_only_api_token_is_rejected(token: str) -> None:
+    with pytest.raises(ValidationError, match="LOCALMIND_API_TOKEN.*non-whitespace"):
+        make_settings(api_token=token)
 
 
 @pytest.mark.parametrize(
@@ -99,12 +113,14 @@ def test_reads_environment_variables(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     monkeypatch.setenv("LOCALMIND_APPROVED_DIRS", '{"notes": "' + unicode_dir.as_posix() + '"}')
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11500")
     monkeypatch.setenv("LOCALMIND_CHAT_MODEL", "llama3.1:8b")
+    monkeypatch.setenv("LOCALMIND_MAX_REQUEST_BYTES", "4096")
 
     settings = Settings(_env_file=None)  # type: ignore[call-arg]
 
     assert settings.approved_dirs["notes"] == unicode_dir
     assert settings.ollama_base_url == "http://localhost:11500"
     assert settings.chat_model == "llama3.1:8b"
+    assert settings.max_request_bytes == 4096
 
 
 def test_remote_ollama_from_environment_fails(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -96,7 +96,7 @@ test("sendChat validates empty, >8,000 chars, and invalid model names before net
   assert.equal(called, false);
 });
 
-test("auto mode keeps live /models and /chat active even when M1b /conversations returns 404", async () => {
+test("live mode keeps /models and /chat active when M1b /conversations returns 404 (no mock data)", async () => {
   let liveChatCalls = 0;
   const fakeFetch = async (url, init) => {
     if (url.endsWith("/health")) {
@@ -147,7 +147,7 @@ test("auto mode keeps live /models and /chat active even when M1b /conversations
   };
 
   const client = new LocalMindApiClient({
-    connectionMode: "auto",
+    connectionMode: "live",
     fetchImpl: fakeFetch,
     mockBackend: new MockBackend({ latencyMs: 0 }),
   });
@@ -162,20 +162,6 @@ test("auto mode keeps live /models and /chat active even when M1b /conversations
   assert.equal(liveChatCalls, 1);
   assert.equal(store.state.messages[1].content, "Live M1 backend answer!");
   assert.equal(store.state.conversations.length, 1);
-});
-
-test("auto mode falls back to MockBackend when backend is unreachable (API_UNREACHABLE)", async () => {
-  const client = new LocalMindApiClient({
-    connectionMode: "auto",
-    fetchImpl: async () => {
-      throw new TypeError("connect ECONNREFUSED 127.0.0.1:8000");
-    },
-    mockBackend: new MockBackend({ latencyMs: 0, seed: true }),
-  });
-
-  const health = await client.health();
-  assert.equal(health.status, "ok");
-  assert.equal(client.usingMockFallback, true);
 });
 
 test("all API_CONTRACT.md error codes map to distinct user-friendly messages without echoing private text", async () => {

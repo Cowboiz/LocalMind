@@ -160,7 +160,7 @@ export class ChatStore {
     this.api.setConnectionMode(mode);
     this._localSessionTranscripts.clear();
     this._update({
-      connectionMode: mode,
+      connectionMode: this.api.connectionMode,
       activeConversationId: null,
       messages: [],
       pendingDeleteId: null,

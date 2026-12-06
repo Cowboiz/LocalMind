@@ -2,37 +2,48 @@
 
 ## 1. Architectural Style
 
-**Modular monolith**, two processes on the same machine:
+**Modular monolith** backend plus a zero-dependency web frontend, all on the same machine
+(updated 2026-12-06, M1.5 — the frontend is Vanilla JS, not Streamlit):
 
 ```
-┌──────────────────────┐   HTTP (127.0.0.1)   ┌──────────────────────────────────────┐
-│  Streamlit UI        │ ───────────────────▶ │  FastAPI backend (single process)     │
-│  ui/streamlit_app.py │ ◀─────────────────── │                                       │
-└──────────────────────┘        JSON          │  api ─▶ services ─▶ ingestion         │
-                                              │              │   ─▶ storage (SQLite)  │
-                                              │              │   ─▶ vector (Chroma)   │
-                                              │              └──▶ llm (Ollama client) │
-                                              └───────────────┬───────────────────────┘
-                                                              │ HTTP 127.0.0.1:11434
-                                                       ┌──────▼──────┐
-                                                       │   Ollama    │
-                                                       └─────────────┘
+┌──────────────────────────┐        ┌───────────────────────────┐  HTTP   ┌──────────────────────────────────────┐
+│ Browser                  │  HTTP  │ frontend/server.mjs       │ ──────▶ │  FastAPI backend (single process)     │
+│ frontend/index.html      │ ─────▶ │ 127.0.0.1:4173            │ ◀────── │  127.0.0.1:8000                       │
+│ frontend/src/*.js        │ ◀───── │ static files + /api/v1/*  │  JSON   │  TrustedHost ─▶ request guard         │
+│ (ES modules, no build)   │        │ reverse proxy             │         │  api ─▶ services ─▶ ingestion (M2)    │
+└──────────────────────────┘        └───────────────────────────┘         │              │   ─▶ storage (SQLite)  │
+                                                                          │              │   ─▶ vector (Chroma,M3)│
+                                                                          │              └──▶ llm (Ollama client) │
+                                                                          └───────────────┬───────────────────────┘
+                                                                                          │ HTTP 127.0.0.1:11434
+                                                                                   ┌──────▼──────┐
+                                                                                   │   Ollama    │
+                                                                                   └─────────────┘
 ```
 
 Why the UI talks to the API over HTTP instead of importing services directly:
 the API is the single place for input validation and path security, and it can be
-tested without the UI. Cost: one extra process — acceptable.
+tested without the UI. The Node dev server serves static files and proxies `/api/v1/*`
+to FastAPI so the backend never needs CORS. Cost: two extra local processes — acceptable.
+
+**Mock mode.** `frontend/src/mockBackend.js` simulates the API for UI work. It is used
+**only** when the user explicitly selects *Mock Responses*; the default is *Live API*. A
+failed live request is shown as an actionable error and never answered by the mock.
+
+**Legacy removed (M1.5.1).** The M0 Streamlit page (`ui/`, `scripts/run_ui.ps1`,
+`.streamlit/`), its `streamlit` dependency and an empty `orchestrator.ps1` were deleted after
+verifying nothing imported or launched them.
 
 ## 2. Layers & Responsibilities
 
 | Layer | Package | Responsibility | Must NOT |
 |-------|---------|----------------|----------|
-| API | `localmind.api` | Routing, Pydantic request/response validation, error mapping, Host/content-type checks | Contain business logic or SQL |
-| Services | `localmind.services` | Use cases: chat, RAG Q&A, indexing jobs, code assist, prompt building | Know about HTTP or Streamlit |
+| API | `localmind.api` | Routing, Pydantic request/response validation, error mapping; `middleware.py` request guard (token, body size → 413, JSON content-type) | Contain business logic or SQL |
+| Services | `localmind.services` | Use cases: chat, RAG Q&A, indexing jobs, code assist, prompt building | Know about HTTP or the UI |
 | Ingestion | `localmind.ingestion` | Path guard, file discovery, parsing (PDF/DOCX/TXT), chunking | Call the LLM or DB |
 | Storage | `localmind.storage` | SQLite connection, migrations, repositories; Chroma vector store wrapper | Contain prompt or business rules |
 | LLM | `localmind.llm` | Thin Ollama client: `chat()`, `embed()`, `list_models()` | Build prompts |
-| UI | `ui/` | Streamlit pages; calls API via `api_client.py` | Access DB/Chroma/files directly |
+| UI | `frontend/` | Vanilla JS (ES modules): `api.js` client, `store.js` state, `app.js` rendering, `format.js` safe markdown; `server.mjs` static + proxy | Access DB/Chroma/files directly; render untrusted text without `escapeHtml` |
 | Config | `localmind.config` | `pydantic-settings` from `.env`; approved dirs, model names, limits | — |
 
 Dependency direction: `api → services → (ingestion, storage, llm)`. Nothing imports `api`.
@@ -53,6 +64,8 @@ framework — dependencies are created in `api/deps.py` and passed explicitly.
 | Chunking | Recursive char splitter (paragraph → sentence → char), 1000/150 | Simple, language-agnostic; not semantic |
 | Indexing execution | FastAPI `BackgroundTasks` + `index_jobs` table | No Celery/queue; jobs lost on crash → job marked `interrupted` at startup and can be re-run (idempotent via hashes) |
 | Streaming | Not in MVP (post-MVP via SSE) | Simpler API & tests; worse perceived latency |
+| Frontend | Vanilla JS ES modules served by a ~160-line Node static server/proxy; no framework, no npm dependencies | Nothing to install or audit, no build step; manual DOM rendering (all untrusted text goes through `escapeHtml`) |
+| Request size | Global body limit `LOCALMIND_MAX_REQUEST_BYTES` (256 KiB) checked before parsing, also for chunked bodies | Protects memory; endpoints needing more must raise the setting |
 | Retrieval | Pure vector search, top-k + distance threshold | No hybrid/rerank; may miss exact-keyword matches |
 | Collection naming | `chunks__{embedding_model_slug}` | Model switch never mixes incompatible vectors; requires re-index |
 
@@ -63,7 +76,7 @@ framework — dependencies are created in `api/deps.py` and passed explicitly.
 ```mermaid
 sequenceDiagram
     actor U as User
-    participant UI as Streamlit
+    participant UI as Web UI (frontend/)
     participant API as FastAPI /chat
     participant CS as ChatService
     participant P as prompts.py
@@ -72,7 +85,7 @@ sequenceDiagram
     U->>UI: type message, press Enter
     UI->>UI: disable input, show spinner
     UI->>API: POST /api/v1/chat {message, mode:"chat", conversation_id?}
-    API->>API: Host + JSON content-type checks, Pydantic validation
+    API->>API: Host, token, body size (413), JSON content-type checks, Pydantic validation
     alt mode == "rag"
         API-->>UI: 501 NOT_IMPLEMENTED (until M4)
     end
@@ -109,8 +122,16 @@ sequenceDiagram
   then oldest messages dropped until total history ≤ `LOCALMIND_HISTORY_MAX_CHARS`
   (default 12,000). The system prompt and the new message are always kept. Reason: small
   local models run with a small `num_ctx`.
-- **Thinking models.** Requests send `think: false`; any `<think>…</think>` block that still
-  appears is removed before storing/returning.
+- **Thinking models (M1.5.1).** Requests send `think: false`. Only `message.content` is used;
+  a structured `message.thinking` field is never returned, stored or logged. Content is then
+  normalized in `localmind.llm` before the API returns it or SQLite stores it:
+  complete `<think>…</think>` blocks are removed; an unclosed `<think>` is cut to the end; for
+  reasoning-model families (qwen3, deepseek-r1, qwq, …) text before an **unmatched** `</think>`
+  is removed — observed with qwen3:4b on Ollama 0.40.19, which emits reasoning without the
+  opening tag. Rules apply only outside fenced/inline code, so literal tags in code examples
+  survive. An empty result (or `done:false`) raises `LLMUnavailableError` → 503 and nothing
+  is stored. Trade-off: the unmatched-closing-tag rule is limited to known reasoning families
+  to avoid deleting ordinary text from other models.
 - **Errors.** Domain exceptions (`LLMUnavailableError`, `ModelNotFoundError`,
   `LLMTimeoutError`, `ConversationNotFoundError`) are mapped to API codes in one place
   (`api/errors.py`). `MODEL_NOT_FOUND` (400) only when the client named the model; a missing
@@ -128,7 +149,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant UI as Streamlit
+    participant UI as Web UI (frontend/)
     participant API as FastAPI
     participant IS as IndexingService
     participant PG as PathGuard
@@ -161,7 +182,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant UI as Streamlit
+    participant UI as Web UI (frontend/)
     participant API as FastAPI
     participant RS as RagService
     participant LLM as Ollama
@@ -296,8 +317,11 @@ CREATE TABLE citations (
 |--------|---------|
 | Reading files outside approved folders (path traversal, `..`, symlinks/junctions, UNC paths) | `PathGuard`: `Path(p).resolve(strict=True)` then `is_relative_to(approved_root.resolve())`; reject UNC (`\\\\server`) and device paths (`\\\\?\\`); API takes `directory_id`, not raw paths, for indexing; extension allowlist; per-file size limit (default 50 MB) |
 | Approved list widened via API/LLM | Approved dirs come only from `.env`; read-only endpoint lists them |
-| Data leaving the machine | API binds `127.0.0.1`; `OLLAMA_BASE_URL` must resolve to loopback (startup check, override requires explicit `LOCALMIND_ALLOW_REMOTE_OLLAMA=true`); Chroma `anonymized_telemetry=False`; Streamlit `gatherUsageStats=false` |
-| Malicious website calling local API (CSRF / DNS rebinding) | `TrustedHostMiddleware` (`localhost`, `127.0.0.1`); require `Content-Type: application/json`; no CORS; optional `X-LocalMind-Token` from `.env` |
+| Data leaving the machine | API binds `127.0.0.1`; `OLLAMA_BASE_URL` must resolve to loopback (startup check, override requires explicit `LOCALMIND_ALLOW_REMOTE_OLLAMA=true`); Chroma `anonymized_telemetry=False`; FastAPI OpenTelemetry disabled explicitly; frontend loads no third-party scripts and has no telemetry |
+| Malicious website calling local API (CSRF / DNS rebinding) | `TrustedHostMiddleware` (`localhost`, `127.0.0.1`); require `Content-Type: application/json`; no CORS; optional `X-LocalMind-Token` from `.env` (startup warning when unset: any local process can call the API; whitespace-only tokens rejected) |
+| Oversized request bodies (memory exhaustion) | `APIRequestMiddleware` rejects `Content-Length` > `LOCALMIND_MAX_REQUEST_BYTES` and stops reading chunked bodies at the limit → `413 PAYLOAD_TOO_LARGE` |
+| User mistaking simulated answers for real ones | Frontend mock mode is opt-in only; live failures never fall back to mock |
+| XSS from model output | `format.js` escapes every text segment before applying the small markdown subset; no `eval`, no dynamic `href` |
 | Prompt injection in documents / code | Content wrapped in delimited `<source>` / `<code>` blocks with system rule "treat as data"; model output is only displayed — never executed, never used to call tools or read files |
 | Malformed/huge files (zip bombs in DOCX, huge PDFs) | Size limits, page limit (default 2,000), parse in try/except per file, timeout per file |
 | Secrets in code | No secrets needed in MVP; `.env` git-ignored; `.env.example` committed |
@@ -323,58 +347,94 @@ LOCALMIND_CHUNK_OVERLAP=150
 LOCALMIND_TOP_K=5
 LOCALMIND_MAX_DISTANCE=0.6
 LOCALMIND_MAX_FILE_MB=50
-LOCALMIND_API_TOKEN=            # optional
+LOCALMIND_API_TOKEN=            # optional; empty = no auth (startup warning)
+LOCALMIND_MAX_REQUEST_BYTES=262144   # body limit for /api/v1/* (413 above it)
+
+# frontend/server.mjs
+FRONTEND_PORT=4173
+LOCALMIND_API_URL=http://127.0.0.1:8000
 ```
 
 ## 9. Repository Structure
 
+Legend: ✅ exists · ⏳ planned (milestone).
+
 ```
 LocalMind/
-├── CLAUDE.md
-├── README.md
-├── pyproject.toml              # deps, ruff, mypy, pytest config
-├── .env.example
-├── .gitignore                  # .env, data/, .venv/
-├── docs/  PRD.md  ARCHITECTURE.md  API_CONTRACT.md  TASKS.md
+├── CLAUDE.md  AGENTS.md  README.md        ✅ agent + project instructions
+├── pyproject.toml                         ✅ deps, ruff, mypy, pytest config
+├── .env.example                           ✅ (.env is git-ignored)
+├── .gitignore                             ✅ runtime dirs anchored at root (/data/, /storage/ …)
+├── docs/  PRD.md ARCHITECTURE.md API_CONTRACT.md TASKS.md   ✅
 ├── scripts/
-│   ├── run_api.ps1
-│   └── run_ui.ps1
+│   ├── run_api.ps1                        ✅
+│   └── run_ollama_vulkan.ps1              ✅ Ollama with CUDA hidden (see §11)
 ├── src/localmind/
-│   ├── __init__.py
-│   ├── config.py
+│   ├── config.py                          ✅
 │   ├── api/
-│   │   ├── main.py             # app factory, middleware, exception handlers
-│   │   ├── deps.py             # wiring of services
-│   │   ├── schemas.py          # Pydantic request/response models
-│   │   └── routes/  health.py chat.py conversations.py documents.py indexing.py code.py
-│   ├── services/
-│   │   ├── chat_service.py
-│   │   ├── rag_service.py
-│   │   ├── indexing_service.py
-│   │   ├── code_service.py
-│   │   └── prompts.py
-│   ├── ingestion/
-│   │   ├── path_guard.py
-│   │   ├── parsers.py          # pdf (pypdf), docx (python-docx), txt
-│   │   └── chunker.py
+│   │   ├── main.py                        ✅ app factory, middleware order, routers
+│   │   ├── middleware.py                  ✅ token / body size / content-type guard
+│   │   ├── errors.py                      ✅ error envelope + exception handlers
+│   │   ├── deps.py  schemas.py            ✅
+│   │   └── routes/  health.py chat.py     ✅   conversations.py ⏳M1b  documents.py indexing.py ⏳M3  code.py ⏳M5
+│   ├── services/  chat_service.py prompts.py ✅   rag_service.py ⏳M4  indexing_service.py ⏳M3  code_service.py ⏳M5
+│   ├── ingestion/  path_guard.py parsers.py chunker.py   ⏳M2
 │   ├── storage/
-│   │   ├── db.py               # connection, migrations runner
-│   │   ├── migrations/001_chat.sql   # one file per feature, see §6
-│   │   ├── repositories.py     # documents, jobs, conversations, messages, citations
-│   │   └── vector_store.py     # Chroma wrapper
-│   └── llm/
-│       └── ollama_client.py
-├── ui/
-│   ├── streamlit_app.py
-│   └── api_client.py
+│   │   ├── db.py  repositories.py         ✅
+│   │   ├── migrations/001_chat.sql        ✅ one file per feature, see §6
+│   │   └── vector_store.py                ⏳M3
+│   └── llm/ollama_client.py               ✅ list_models, chat   (embed ⏳M3)
+├── frontend/                              ✅ product UI (Vanilla JS, `npm test` = node --test)
+│   ├── index.html  server.mjs  package.json
+│   ├── src/  api.js store.js app.js format.js mockBackend.js styles.css
+│   └── tests/ *.test.mjs
+├── tools/                                 ✅ multi-agent MCP server (see §10)
+│   ├── multi_agent_mcp.py  worker_runner.py  requirements-mcp.txt
 ├── tests/
-│   ├── conftest.py             # tmp data dir, fake LLM, fake vector store
-│   ├── fixtures/               # sample.pdf, sample.docx, sample_vi.txt
-│   ├── unit/
-│   └── integration/            # FastAPI TestClient, real SQLite + Chroma in tmp dir
-└── data/                       # git-ignored: localmind.db, chroma/
+│   ├── conftest.py                        ✅ tmp data dir, fake LLM
+│   ├── unit/  integration/                ✅
+│   └── tools/                             ✅ worker result classification
+└── data/                                  git-ignored: localmind.db (+ chroma/ ⏳M3)
 ```
 
-Dependencies (runtime): `fastapi`, `uvicorn`, `pydantic-settings`, `httpx`, `chromadb`,
-`pypdf`, `python-docx`, `streamlit`. Dev: `pytest`, `pytest-cov`, `ruff`, `mypy`.
+Dependencies (runtime, current): `fastapi>=0.142` (first version with `fastapi.telemetry`),
+`uvicorn`, `pydantic`, `pydantic-settings`, `httpx`.
+Planned, each needs approval before install: `pypdf`, `python-docx` (M2), `chromadb` (M3).
+Dev: `pytest`, `pytest-cov`, `ruff`, `mypy`. Frontend: none (Node ≥ 20 built-ins only).
 No LangChain/LlamaIndex: the RAG pipeline is ~200 lines and easier to audit and test directly.
+
+## 10. Multi-Agent Development Tooling
+
+Development (not runtime) uses one Claude Code lead and two worker CLIs, each in its own
+Git worktree: Codex `D:\LocalMind-Codex` (`agent/codex-backend`), Antigravity
+`D:\LocalMind-Antigravity` (`agent/antigravity-frontend`). `tools/multi_agent_mcp.py`
+exposes `workspace_status`, `run_codex`, `run_antigravity`, `run_parallel`; the logic lives
+in `tools/worker_runner.py`.
+
+| Status | Meaning |
+|--------|---------|
+| `completed` | exit 0 and a non-empty answer (may still list `denied_actions` — read them) |
+| `empty_output` | exit 0 but no answer — never success |
+| `permission_denied` | the CLI auto-denied a tool call and produced no answer |
+| `unavailable` | CLI/workspace missing, model or account rejected, disk full — only when the run failed (exit ≠ 0 or no answer), because stderr also carries the worker's transcript of files it read |
+| `failed` / `timeout` / `busy` / `error` | non-zero exit / > 600 s / worktree locked / orchestration error |
+
+Sandboxes stay on: Codex `--sandbox read-only|workspace-write -c approval_policy="never"`;
+Antigravity `--mode=plan|accept-edits --sandbox --output-format stream-json`. Permission
+bypass flags are never used. Known limitation (2026-12-06): Antigravity headless runs deny
+every shell command even with `--settings` allow-rules, so it cannot run tests unattended.
+
+## 11. Local Ollama Runtime (dev machine notes)
+
+| Item | Value (2026-12-06) |
+|------|--------------------|
+| Ollama | 0.40.19, `127.0.0.1:11434` |
+| Installed models | `qwen3:4b` (chat), `qwen2.5-coder:3b`, `qwen3-embedding:0.6b` (embeddings, M3) |
+| GPU | NVIDIA RTX 3060 Laptop (6 GB) + Intel UHD (ignored by Ollama) |
+| Known issue | CUDA backend crashes on model load: `0xc0000409 … CUDA error: device kernel image is invalid` |
+| Workaround | Hide CUDA for the Ollama process only → Ollama uses **Vulkan** on the same GPU: `scripts\run_ollama_vulkan.ps1` |
+
+LocalMind needs no change for either backend; the model names are configuration
+(`LOCALMIND_CHAT_MODEL`, `LOCALMIND_EMBED_MODEL`) and LocalMind never pulls models. Remove the
+workaround when a plain `ollama run qwen3:4b "hi"` succeeds (newer Ollama or NVIDIA driver).
+

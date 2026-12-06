@@ -47,6 +47,17 @@ class Settings(BaseSettings):
     history_max_chars: int = Field(default=12000, gt=0)
     data_dir: Path = Path("data")
     api_token: SecretStr = SecretStr("")
+    max_request_bytes: int = Field(default=262144, gt=0)
+
+    @field_validator("api_token")
+    @classmethod
+    def validate_api_token(cls, value: SecretStr) -> SecretStr:
+        token = value.get_secret_value()
+        if token and not token.strip():
+            raise ValueError(
+                "LOCALMIND_API_TOKEN must be empty or contain non-whitespace characters."
+            )
+        return value
 
     @field_validator("approved_dirs")
     @classmethod

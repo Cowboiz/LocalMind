@@ -2,7 +2,7 @@
  * Browser entrypoint binding ChatStore to the DOM.
  */
 
-import { LocalMindApiClient } from "./api.js";
+import { LocalMindApiClient, normalizeConnectionMode } from "./api.js";
 import { MockBackend } from "./mockBackend.js";
 import { ChatStore, MAX_MESSAGE_LENGTH } from "./store.js";
 import {
@@ -40,10 +40,10 @@ const STARTER_PROMPTS = [
 ];
 
 function createStoreFromBrowserSession() {
-  let savedMode = "auto";
+  let savedMode = "live";
   let savedToken = "";
   try {
-    savedMode = sessionStorage.getItem(SESSION_MODE_KEY) || "auto";
+    savedMode = sessionStorage.getItem(SESSION_MODE_KEY) || "live";
     savedToken = sessionStorage.getItem(SESSION_TOKEN_KEY) || "";
   } catch {
     // Ignore storage access errors
@@ -56,7 +56,8 @@ function createStoreFromBrowserSession() {
 
   const apiClient = new LocalMindApiClient({
     baseUrl: "/api/v1",
-    connectionMode: savedMode === "mock" || savedMode === "live" ? savedMode : "auto",
+    // Live is the default; mock only when the user explicitly selected it this session.
+    connectionMode: normalizeConnectionMode(savedMode),
     token: savedToken,
     mockBackend,
   });
@@ -417,7 +418,7 @@ function mountApp() {
       els.viewport.innerHTML = `
         <div class="empty-state">
           <span class="empty-badge">
-            ${state.usingMockFallback ? "Mock Responses Active (Backend M1 Pending)" : "Connected to 127.0.0.1"}
+            ${state.usingMockFallback ? "Mock mode — simulated answers, not from your local model" : "Live API · 127.0.0.1"}
           </span>
           <h3 class="empty-title">${escapeHtml(modeTitle)}</h3>
           <p class="empty-subtitle">${escapeHtml(modeDesc)}</p>

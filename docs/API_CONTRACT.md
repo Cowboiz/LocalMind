@@ -6,6 +6,12 @@ Base URL: `http://127.0.0.1:8000/api/v1` · Format: JSON (UTF-8) · Bound to loo
 
 - Requests with a body must send `Content-Type: application/json` (else `415`).
 - Optional header `X-LocalMind-Token: <token>` — required only if `LOCALMIND_API_TOKEN` is set (else `401`).
+  An empty token disables auth (the server logs a startup warning); a whitespace-only token is a config error.
+- Request bodies are limited to `LOCALMIND_MAX_REQUEST_BYTES` (default 262144 = 256 KiB). The limit is
+  checked before parsing: a larger `Content-Length`, or a chunked body that grows past the limit,
+  returns `413 PAYLOAD_TOO_LARGE` with `details.max_bytes`. An invalid `Content-Length` returns `400`.
+- Guard order for `/api/v1/*`: Host (`400`, plain text from TrustedHost) → token (`401`) →
+  body size (`400`/`413`) → content type (`415`) → validation (`400`).
 - IDs are UUID4 strings. Timestamps are ISO-8601 UTC (`2026-12-05T08:30:00Z`).
 - List endpoints: `?limit=` (1–100, default 20) and `?offset=` (≥ 0, default 0).
 - Unknown fields in request bodies are rejected (`extra="forbid"`).
@@ -24,7 +30,7 @@ Base URL: `http://127.0.0.1:8000/api/v1` · Format: JSON (UTF-8) · Bound to loo
 | 403 | `PATH_NOT_ALLOWED` | Path outside approved dirs, bad extension, symlink escape |
 | 404 | `NOT_FOUND` | Resource id unknown |
 | 409 | `JOB_ALREADY_RUNNING` | Index job already running for that directory |
-| 413 | `PAYLOAD_TOO_LARGE` | Code/file over limit |
+| 413 | `PAYLOAD_TOO_LARGE` | Request body over `LOCALMIND_MAX_REQUEST_BYTES` (any endpoint); code/file over its limit (M5) |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | Not JSON |
 | 501 | `NOT_IMPLEMENTED` | Valid request for a feature not built yet (e.g. `mode="rag"` before M4) |
 | 503 | `LLM_UNAVAILABLE` | Ollama unreachable, unexpected Ollama response, or the **configured default** model is missing |
@@ -44,6 +50,8 @@ content, prompts, document text or stack traces. Clients branch on `code`, never
   "indexed_documents": 42, "version": "0.1.0" }
 ```
 `status` is `"degraded"` if Ollama is down (still HTTP 200).
+`indexed_documents` is added with indexing (M3); until then the response omits it — clients
+must treat it as optional.
 
 ### `GET /models`
 ```json

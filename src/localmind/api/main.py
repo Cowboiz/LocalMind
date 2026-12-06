@@ -4,16 +4,16 @@
 """
 
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from hmac import compare_digest
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI
 from fastapi.telemetry import TelemetryConfig
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from localmind import __version__
-from localmind.api.errors import error_response, register_error_handlers
+from localmind.api.errors import register_error_handlers
+from localmind.api.middleware import APIRequestMiddleware
 from localmind.api.routes import chat, health
 from localmind.config import Settings
 from localmind.llm.ollama_client import LLMClient, OllamaClient
@@ -56,6 +56,11 @@ def create_app(settings: Settings | None = None, llm_client: LLMClient | None = 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         initialize(db_path)
+        if not api_token:
+            logger.warning(
+                "Any local process can call the API. "
+                "Set LOCALMIND_API_TOKEN to require authentication."
+            )
         yield
 
     app = FastAPI(
@@ -71,24 +76,12 @@ def create_app(settings: Settings | None = None, llm_client: LLMClient | None = 
         history_max_chars=settings.history_max_chars,
     )
 
-    @app.middleware("http")
-    async def check_api_request(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        if request.url.path.startswith(f"{API_PREFIX}/"):
-            supplied = request.headers.get("X-LocalMind-Token", "").encode("utf-8")
-            if api_token and not compare_digest(api_token, supplied):
-                return error_response(401, "UNAUTHORIZED", "Missing or invalid LocalMind token.")
-            has_body = request.headers.get("content-length", "0") != "0" or (
-                "transfer-encoding" in request.headers
-            )
-            media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            if has_body and media_type != "application/json":
-                return error_response(
-                    415, "UNSUPPORTED_MEDIA_TYPE", "Send Content-Type: application/json."
-                )
-        return await call_next(request)
-
+    app.add_middleware(
+        APIRequestMiddleware,
+        path_prefix=f"{API_PREFIX}/",
+        api_token=api_token,
+        max_bytes=settings.max_request_bytes,
+    )
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
     register_error_handlers(app)
     app.include_router(health.router, prefix=API_PREFIX)

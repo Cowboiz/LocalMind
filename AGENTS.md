@@ -7,12 +7,18 @@ local document processing and knowledge retrieval.
 
 ## Shared Context
 Before starting a task, read the relevant files:
-- docs/PROJECT_CONTEXT.md
-- docs/ARCHITECTURE.md
-- docs/REQUIREMENTS.md
-- docs/API_CONTRACT.md
-- docs/TASKS.md
-- docs/HANDOFF.md
+- docs/PRD.md — product context and requirements
+- docs/ARCHITECTURE.md — architecture, security design, repository layout
+- docs/API_CONTRACT.md — REST API contract (source of truth for frontend and backend)
+- docs/TASKS.md — milestones, task ids and acceptance criteria
+
+Handoff reports go in your final answer (see "Handoff" below); there is no separate handoff file.
+
+## Stack
+- Backend: Python 3.12+, FastAPI (>= 0.142), SQLite, Ollama on 127.0.0.1 — `src/localmind/`
+- Frontend: Vanilla JS ES modules, no build step, no npm dependencies — `frontend/`
+- Tests: backend `D:\LocalMind\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider`;
+  frontend `cd frontend && npm test`
 
 ## Agent Responsibilities
 

@@ -8,7 +8,13 @@ checks are listed as **manual** steps.
 ---
 
 Agent assignment (see AGENTS.md): `B` tasks → Codex (backend), `F` tasks → Antigravity
-(frontend/QA), Claude Code reviews every task before human approval. Each task ends with
+(frontend/QA), Claude Code reviews every task before human approval. If a worker is
+`unavailable` / `permission_denied` (see ARCHITECTURE.md §10), Claude Code may implement
+the task directly and says so in the report.
+
+**UI technology (decided 2026-12-06, M1.5):** the product UI is the Vanilla JS app in
+`frontend/` (tests: `cd frontend && npm test`). The M0 Streamlit page was removed in M1.5.1;
+every "UI" task below targets `frontend/`. Each task ends with
 the AGENTS.md handoff report (task id, changes, files, test results, known issues).
 
 ---
@@ -19,7 +25,7 @@ the AGENTS.md handoff report (task id, changes, files, test results, known issue
 - [x] `config.py` with `pydantic-settings`; approved dirs validated (missing dir → warning), Ollama URL is loopback
 - [x] `api/main.py` app factory + `TrustedHostMiddleware` + JSON error handlers + FastAPI telemetry disabled
 - [x] `GET /api/v1/health`
-- [x] `scripts/run_api.ps1`, `scripts/run_ui.ps1`
+- [x] `scripts/run_api.ps1` (`scripts/run_ui.ps1` Streamlit launcher removed in M1.5.1)
 
 **Acceptance**
 - `pytest` runs green; `ruff check` and `mypy src` clean.
@@ -74,32 +80,53 @@ contract approved ─▶ CHAT-F1 ─▶ CHAT-F2 ──────┴─▶ CHAT
 
 **Acceptance (integration, TestClient + fake LLM + temp DB):** happy path new + existing conversation; empty / whitespace-only / 8,001 chars / unknown field / bad UUID → 400; unknown `conversation_id` → 404; `text/plain` → 415; `mode=rag` → 501; LLM down → 503, timeout → 504, unknown requested model → 400 `MODEL_NOT_FOUND`; response schema matches contract (`mode`, `grounded:false`, `citations:[]`). `pytest`, `ruff`, `mypy` clean.
 
-### CHAT-F1 — UI API client (Antigravity) · deps: approved contract (can start against a stub)
-- [ ] `ui/api_client.py`: `chat(message, conversation_id, model)`, `models()`; per-call timeouts (chat 130 s, others 10 s)
-- [ ] Parse error JSON into `ApiError(status, code, message)`; network failure → `ApiError(code="API_UNREACHABLE")`
+### CHAT-F1 — UI API client (Antigravity) · ✅ implemented in `frontend/src/api.js`
+- [x] `LocalMindApiClient`: `sendChat`, `listModels`, `health`; per-call timeouts (chat 130 s, others 10 s)
+- [x] Error JSON → `LocalMindApiError(status, code, message)`; network failure / proxy 502 → `API_UNREACHABLE`
+- [x] M1.5: live mode is the default; mock only by explicit choice; live failures never return mock answers
 
-**Acceptance:** unit tests with `httpx.MockTransport` for success, each error code, unreachable API, chat timeout value.
+**Acceptance:** `frontend/tests/api.test.mjs`, `frontend/tests/live_mode.test.mjs` (node --test).
 
-### CHAT-F2 — Chat page (Antigravity) · deps: F1
-- [ ] Transcript with `st.chat_message`; `conversation_id` + transcript in `st.session_state`
-- [ ] **Loading:** spinner while waiting; `st.chat_input` disabled; no double submit
-- [ ] **Response:** answer appended; `citations` rendered generically if non-empty (expander: path, page, snippet)
-- [ ] **Error:** user-friendly text per `code` (`LLM_UNAVAILABLE`, `LLM_TIMEOUT`, `MODEL_NOT_FOUND`, `NOT_FOUND`, `API_UNREACHABLE`, fallback); **Retry** resends the kept text; failed turn not shown as answered
-- [ ] Model selector from `GET /models` (default preselected); "New conversation" button; banner when `/health` is degraded
+### CHAT-F2 — Chat page (Antigravity) · ✅ implemented in `frontend/src/{store,app,format}.js`
+- [x] Transcript; server-owned `conversation_id`; input disabled and no double submit while sending
+- [x] Answer appended; citations rendered when present; untrusted text escaped
+- [x] Error banner per `code` with **Retry**; failed turn not shown as answered
+- [x] Model selector from `GET /models`; "New conversation"; degraded banner from `/health`
 
-**Acceptance:** Streamlit `AppTest` covers success, each error state, retry, new conversation; input disabled while pending.
+**Acceptance:** `frontend/tests/store_and_format.test.mjs`, `ui_markup_and_proxy.test.mjs`.
 
-### CHAT-F3 — End-to-end check (Antigravity) · deps: B5, F2
-- [ ] Manual browser run with real Ollama (`qwen3:4b`): multi-turn chat, page reload keeps no stale state, stop Ollama → error + retry works after restart
-- [ ] Report results in the handoff (screenshots optional)
+### CHAT-F3 — End-to-end check · deps: B5, F2
+- [ ] Real Ollama: multi-turn chat, restart keeps history, stop Ollama → error + retry works
+      (automated smoke run recorded in the M1.5 report; browser click-through still manual)
 
 **M1 Definition of Done:** all task acceptance criteria met, tests executed and reported,
 Claude Code review passed, human approval before merge.
 
+## M1.5 — Foundation Hardening (≈ 0.5 day) — 2026-12-06
+
+- [x] `.gitignore`: runtime dirs anchored at the repo root; `src/localmind/storage/` new files no longer ignored
+- [x] Orchestrator: evidence-based worker statuses (`empty_output`, `permission_denied`, `unavailable`, …) + tests
+- [x] Frontend: live mode default, mock opt-in only, no silent mock answers + regression tests
+- [x] Backend: `fastapi>=0.142`; body limit → `413 PAYLOAD_TOO_LARGE`; token startup warning + validation
+- [x] Docs aligned with Vanilla JS / FastAPI / SQLite / Ollama
+- [x] Owner decisions: remove Streamlit legacy + empty `orchestrator.ps1` (done in M1.5.1)
+- [ ] Owner decision: canonical stable branch `main` on the remote
+
+## M1.5.1 — Final Stabilization — 2026-12-06
+
+- [x] LLM output normalization: structured `content` only, reasoning stripped (incl. qwen3 unmatched
+      `</think>`), code examples preserved, empty/incomplete answers → 503, only normalized text stored
+- [x] Legacy cleanup: `ui/`, `scripts/run_ui.ps1`, `.streamlit/`, `streamlit` dependency, `orchestrator.ps1`
+- [x] Ollama CUDA crash documented; Vulkan workaround `scripts/run_ollama_vulkan.ps1` (process-scoped)
+- [x] `.env.example` models aligned with installed models; code defaults unchanged
+- [x] Antigravity recorded as unavailable for autonomous implementation; Claude is the frontend fallback
+- [x] Worker classifier: a finished run is never `unavailable` because its transcript mentions a marker
+
 ## M1b — Chat History UI (≈ 0.5 day)
 
 - [ ] Routes: `GET /conversations`, `GET /conversations/{id}/messages`, `DELETE /conversations/{id}` per API_CONTRACT.md
-- [ ] Streamlit sidebar: conversation list, open, delete with confirmation
+- [ ] Frontend sidebar (`frontend/`, already built against the contract): verify list/open/delete with
+      confirmation against the real routes; remove the "history unavailable on 404" path once routes exist
 
 **Acceptance:** list ordered by `updated_at` desc with paging; delete cascades messages; reopening a conversation continues it; **manual:** restart keeps history.
 
@@ -127,7 +154,7 @@ No embeddings yet — pure, well-tested functions.
 - [ ] `IndexingService`: hash-based incremental indexing, per-file error isolation, mark missing files deleted, progress updates
 - [ ] On startup: `running` jobs → `interrupted`
 - [ ] Routes: `GET /directories`, `POST /index/jobs`, `GET /index/jobs/{id}`, `GET /documents`, `DELETE /documents/{id}`
-- [ ] Streamlit: Documents page (pick directory, start job, progress bar, table with status/errors)
+- [ ] Frontend (`frontend/`): Documents page (pick directory, start job, progress bar, table with status/errors)
 
 **Acceptance**
 - Integration with fake embedder + real Chroma in tmp dir: index fixtures → correct counts; re-run → all `skipped`; modify one file → only it re-indexed with old chunks removed; delete file on disk → `deleted` and vectors gone.
@@ -142,7 +169,7 @@ No embeddings yet — pure, well-tested functions.
 - [ ] Migration for `citations` (next free number); add `top_k` / `document_ids` to `ChatRequest`; `mode="rag"` stops returning 501
 - [ ] `RagService`: embed query → retrieve → threshold → prompt → LLM → parse `[n]` → validate → save citation snapshots
 - [ ] `POST /chat` with `mode=rag`, `document_ids` filter
-- [ ] Streamlit: RAG toggle, citations under answers (expandable: path, page, snippet)
+- [ ] Frontend (`frontend/`): RAG toggle, citations under answers (expandable: path, page, snippet)
 - [ ] `tests/eval/` — 30 Q&A pairs (VI + EN) over fixture docs + script to run against real Ollama
 
 **Acceptance**
@@ -156,7 +183,7 @@ No embeddings yet — pure, well-tested functions.
 - [ ] `CodeService` with `explain` / `review` prompts; line-numbered code input
 - [ ] Review output: request JSON; tolerant parser → `issues[]`; fallback `structured=false`
 - [ ] `POST /code/analyze` (code or `file_path` via PathGuard, 200 KB limit)
-- [ ] Streamlit: Code page (paste or choose file from approved dir, task select, issues table)
+- [ ] Frontend (`frontend/`): Code page (paste or choose file from approved dir, task select, issues table)
 
 **Acceptance**
 - Unit: parser on valid JSON, JSON in markdown fences, garbage → fallback.
@@ -166,7 +193,7 @@ No embeddings yet — pure, well-tested functions.
 
 ## M6 — Hardening & Release v0.1 (≈ 1 day)
 
-- [ ] Logging policy (no content in logs), optional API token
+- [ ] Logging policy (no content in logs); optional API token ✅ done in M1.5
 - [ ] Privacy check: run full session with network monitored — no outbound connections
 - [ ] README: install Ollama, pull models, configure `.env`, run scripts, troubleshooting
 - [ ] Tag `v0.1.0`

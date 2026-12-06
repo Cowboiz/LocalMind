@@ -79,7 +79,7 @@ review/explain code, and find past conversations.
 
 | Category | Requirement |
 |----------|-------------|
-| Privacy | No network traffic leaves the machine at runtime. Telemetry of ChromaDB and Streamlit disabled. |
+| Privacy | No network traffic leaves the machine at runtime. Telemetry of ChromaDB and FastAPI disabled; the web UI loads no third-party scripts. |
 | Platform | Windows 10/11, Python 3.12. Paths with spaces and Unicode (e.g. Vietnamese) filenames work. |
 | Performance | Retrieval (embed query + vector search) p95 < 1 s for 20k chunks. Indexing ≥ 1 page/s on a 16 GB CPU-only reference machine with default embedding model. |
 | Reliability | One failing file never aborts a job; errors are recorded per file. Restart-safe: SQLite + Chroma persist on disk. |
