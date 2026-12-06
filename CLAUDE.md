@@ -30,9 +30,12 @@ Respond to the user in Vietnamese.
 - Business logic
 - Backend tests
 
-Workspace: D:\LocalMind-Codex
+Workspace: D:\LocalMind-Codex-M23 (M2 + M3; base `m1.5.1-stable`)
 
-Branch: agent/codex-backend
+Branch: agent/codex-m2-m3
+
+(The M1 worktree `D:\LocalMind-Codex` / `agent/codex-backend` is retired: its work is in
+`m1.5.1-stable`, backed up as `backup/codex-m151` and tag `backup/codex-m151-stash`.)
 
 ### Antigravity — Frontend Agent
 

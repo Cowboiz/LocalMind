@@ -118,6 +118,8 @@ Claude Code review passed, human approval before merge.
       `</think>`), code examples preserved, empty/incomplete answers → 503, only normalized text stored
 - [x] Legacy cleanup: `ui/`, `scripts/run_ui.ps1`, `.streamlit/`, `streamlit` dependency, `orchestrator.ps1`
 - [x] Ollama CUDA crash documented; Vulkan workaround `scripts/run_ollama_vulkan.ps1` (process-scoped)
+- [x] Runtime hardening (2026-12-06): `OLLAMA_MODELS` respected, `-Backend/-ContextLength/-LogFile`,
+      read-only `scripts/check_ollama.ps1`; Vulkan backend + 100% offload verified for all 3 models
 - [x] `.env.example` models aligned with installed models; code defaults unchanged
 - [x] Antigravity recorded as unavailable for autonomous implementation; Claude is the frontend fallback
 - [x] Worker classifier: a finished run is never `unavailable` because its transcript mentions a marker

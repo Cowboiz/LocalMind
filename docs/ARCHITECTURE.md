@@ -368,7 +368,8 @@ LocalMind/
 ├── docs/  PRD.md ARCHITECTURE.md API_CONTRACT.md TASKS.md   ✅
 ├── scripts/
 │   ├── run_api.ps1                        ✅
-│   └── run_ollama_vulkan.ps1              ✅ Ollama with CUDA hidden (see §11)
+│   ├── run_ollama_vulkan.ps1              ✅ Ollama with CUDA hidden (see §11)
+│   └── check_ollama.ps1                   ✅ read-only runtime check (see §11)
 ├── src/localmind/
 │   ├── config.py                          ✅
 │   ├── api/
@@ -406,10 +407,15 @@ No LangChain/LlamaIndex: the RAG pipeline is ~200 lines and easier to audit and 
 ## 10. Multi-Agent Development Tooling
 
 Development (not runtime) uses one Claude Code lead and two worker CLIs, each in its own
-Git worktree: Codex `D:\LocalMind-Codex` (`agent/codex-backend`), Antigravity
-`D:\LocalMind-Antigravity` (`agent/antigravity-frontend`). `tools/multi_agent_mcp.py`
+Git worktree: Codex `D:\LocalMind-Codex-M23` (`agent/codex-m2-m3`, from `m1.5.1-stable`),
+Antigravity `D:\LocalMind-Antigravity` (`agent/antigravity-frontend`). `tools/multi_agent_mcp.py`
 exposes `workspace_status`, `run_codex`, `run_antigravity`, `run_parallel`; the logic lives
-in `tools/worker_runner.py`.
+in `tools/worker_runner.py`. Worktree paths/branches are machine-specific and can be overridden
+with `LOCALMIND_CODEX_WORKSPACE`, `LOCALMIND_CODEX_BRANCH`, `LOCALMIND_ANTIGRAVITY_WORKSPACE`,
+`LOCALMIND_ANTIGRAVITY_BRANCH` (e.g. in the MCP server's `env` block); `execute_agent` refuses
+to run when the worktree is on a different branch. Workers run pytest with
+`--basetemp=.pytest_tmp/<agent>` (ignored, one folder per OS identity: the Codex sandbox runs
+as a separate Windows user, so shared temp folders end in "Permission denied").
 
 | Status | Meaning |
 |--------|---------|
@@ -428,11 +434,18 @@ every shell command even with `--settings` allow-rules, so it cannot run tests u
 
 | Item | Value (2026-12-06) |
 |------|--------------------|
-| Ollama | 0.40.19, `127.0.0.1:11434` |
-| Installed models | `qwen3:4b` (chat), `qwen2.5-coder:3b`, `qwen3-embedding:0.6b` (embeddings, M3) |
-| GPU | NVIDIA RTX 3060 Laptop (6 GB) + Intel UHD (ignored by Ollama) |
+| Ollama | 0.40.19, `127.0.0.1:11434`, models in the user's `OLLAMA_MODELS` folder (machine-specific, not in the repo) |
+| Installed models | `qwen3:4b` (chat), `qwen2.5-coder:3b` (coding, not used by LocalMind), `qwen3-embedding:0.6b` (embeddings, 1024-dim, M3) |
+| GPU | NVIDIA RTX 3060 Laptop (6 GB, driver 546.33 / CUDA 12.3) + Intel UHD (ignored by Ollama) |
+| Verified | runner loads `ggml-vulkan.dll`; 100% GPU offload, ctx 4096 (VRAM default); qwen3:4b ≈ 70 tok/s, qwen2.5-coder:3b ≈ 84 tok/s |
+| Check | `scripts\check_ollama.ps1` (read-only): installed vs configured models, GPU %, backend DLL of the running runner |
 | Known issue | CUDA backend crashes on model load: `0xc0000409 … CUDA error: device kernel image is invalid` |
 | Workaround | Hide CUDA for the Ollama process only → Ollama uses **Vulkan** on the same GPU: `scripts\run_ollama_vulkan.ps1` |
+
+`run_ollama_vulkan.ps1` sets everything for its own process only (`OLLAMA_HOST` loopback,
+`CUDA_VISIBLE_DEVICES=-1`, optional `-ContextLength`), never overrides `OLLAMA_MODELS` (it reads
+the persisted User/Machine value when the terminal predates it), refuses to start when 11434 is
+already taken, and offers `-Backend Cuda|Auto` to re-test after updates.
 
 LocalMind needs no change for either backend; the model names are configuration
 (`LOCALMIND_CHAT_MODEL`, `LOCALMIND_EMBED_MODEL`) and LocalMind never pulls models. Remove the

@@ -154,7 +154,7 @@ def fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         return ""
 
     monkeypatch.setattr(worker_runner, "git_info", fake_git)
-    calls["branch"] = "agent/codex-backend"
+    calls["branch"] = worker_runner.AGENTS["codex"]["branch"]
     return calls
 
 
@@ -184,7 +184,7 @@ def test_execute_agent_reports_empty_output(
 def test_execute_agent_reports_permission_denied(
     fake_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake_env["branch"] = "agent/antigravity-frontend"
+    fake_env["branch"] = worker_runner.AGENTS["antigravity"]["branch"]
     _mock_run(monkeypatch, fake_env, returncode=0, stdout="", stderr=AGY_DENIED_STDERR)
     assert worker_runner.execute_agent("antigravity", "task")["status"] == "permission_denied"
 
@@ -242,3 +242,28 @@ def test_execute_agent_strips_foreign_credentials(
     assert "ANTHROPIC_API_KEY" not in env
     assert "GEMINI_API_KEY" not in env
     assert fake_env["run"][0]["shell"] is False
+
+
+# ------------------------------------------------------------------ configuration
+
+
+def test_workspaces_can_be_overridden_by_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import importlib
+
+    monkeypatch.setenv("LOCALMIND_CODEX_WORKSPACE", str(tmp_path / "codex"))
+    monkeypatch.setenv("LOCALMIND_CODEX_BRANCH", "agent/test-branch")
+    try:
+        reloaded = importlib.reload(worker_runner)
+        assert reloaded.AGENTS["codex"]["workspace"] == tmp_path / "codex"
+        assert reloaded.AGENTS["codex"]["branch"] == "agent/test-branch"
+    finally:
+        monkeypatch.delenv("LOCALMIND_CODEX_WORKSPACE")
+        monkeypatch.delenv("LOCALMIND_CODEX_BRANCH")
+        importlib.reload(worker_runner)
+
+
+def test_prompt_pins_pytest_temp_dir_per_agent() -> None:
+    prompt = worker_runner.build_prompt("codex", "task", allow_edits=True)
+    assert "--basetemp=.pytest_tmp/codex" in prompt

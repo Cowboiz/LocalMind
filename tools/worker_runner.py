@@ -30,16 +30,25 @@ import time
 from pathlib import Path
 from typing import Any
 
+# Worktree locations are machine-specific; override them without code changes, e.g. in the
+# MCP server's "env" block (see docs/ARCHITECTURE.md §10).
+CODEX_WORKSPACE = os.environ.get("LOCALMIND_CODEX_WORKSPACE", r"D:\LocalMind-Codex-M23")
+CODEX_BRANCH = os.environ.get("LOCALMIND_CODEX_BRANCH", "agent/codex-m2-m3")
+ANTIGRAVITY_WORKSPACE = os.environ.get(
+    "LOCALMIND_ANTIGRAVITY_WORKSPACE", r"D:\LocalMind-Antigravity"
+)
+ANTIGRAVITY_BRANCH = os.environ.get("LOCALMIND_ANTIGRAVITY_BRANCH", "agent/antigravity-frontend")
+
 AGENTS: dict[str, dict[str, Any]] = {
     "codex": {
-        "workspace": Path(r"D:\LocalMind-Codex"),
-        "branch": "agent/codex-backend",
+        "workspace": Path(CODEX_WORKSPACE),
+        "branch": CODEX_BRANCH,
         "role": "Senior Backend Engineer",
         "scope": "Backend, API, database, RAG and backend tests",
     },
     "antigravity": {
-        "workspace": Path(r"D:\LocalMind-Antigravity"),
-        "branch": "agent/antigravity-frontend",
+        "workspace": Path(ANTIGRAVITY_WORKSPACE),
+        "branch": ANTIGRAVITY_BRANCH,
         "role": "Senior Frontend Engineer",
         "scope": "Frontend, UI/UX, components and frontend tests",
     },
@@ -131,6 +140,8 @@ Rules:
 - Do not install dependencies without approval.
 - Report blocked actions and failed tests.
 - Never claim that unexecuted tests have passed.
+- Run pytest with --basetemp=.pytest_tmp/{agent} (create .pytest_tmp first if missing);
+  never create temporary folders elsewhere in the worktree.
 
 Return a concise report containing:
 1. Task summary

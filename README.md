@@ -41,12 +41,16 @@ If `ollama run qwen3:4b "hi"` fails with `CUDA error: device kernel image is inv
 CUDA hidden for that process only — Ollama then uses Vulkan on the same GPU:
 
 ```powershell
-.\scripts\run_ollama_vulkan.ps1
+.\scripts\run_ollama_vulkan.ps1                    # foreground, Ctrl+C stops it
+.\scripts\run_ollama_vulkan.ps1 -LogFile "$env:LOCALAPPDATA\Ollama\localmind-serve.log"  # background
+.\scripts\check_ollama.ps1                         # read-only: models, GPU %, actual backend DLL
 # equivalent one-off, current PowerShell session only:
 $env:CUDA_VISIBLE_DEVICES = "-1"; ollama serve
 ```
 
-Nothing system-wide is changed. Use models you already have (`ollama list`) and set them in
+Nothing system-wide is changed. An existing `OLLAMA_MODELS` (e.g. models on another drive) is
+respected, also from a terminal opened before it was set. `-Backend Cuda` re-tests CUDA after an
+Ollama or driver update. Use models you already have (`ollama list`) and set them in
 `.env`; LocalMind never downloads models.
 
 ## Development
