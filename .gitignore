@@ -1,5 +1,7 @@
 # Python
 __pycache__/
+*.pyc
+.pytest_cache/
 *.py[cod]
 *.egg-info/
 .venv/
@@ -15,8 +17,34 @@ htmlcov/
 
 # Local configuration and runtime data (never commit)
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+secrets.json
 data/
 
 # Claude Code local state
 .claude/worktrees/
 .claude/settings.local.json
+CLAUDE.local.md
+*.code-workspace
+
+# Logs
+*.log
+
+# Frontend
+node_modules/
+dist/
+
+# Local data - adjust to actual project structure
+data/private
+uploads/
+storage/
+vector_store/
+*.sqlite3
+
+# IDE and OS
+.DS_Store
+Thumbs.db
