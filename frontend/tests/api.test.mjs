@@ -96,7 +96,7 @@ test("sendChat validates empty, >8,000 chars, and invalid model names before net
   assert.equal(called, false);
 });
 
-test("live mode keeps /models and /chat active when M1b /conversations returns 404 (no mock data)", async () => {
+test("live mode: a failing /conversations surfaces a history error, chat still works, never mock data", async () => {
   let liveChatCalls = 0;
   const fakeFetch = async (url, init) => {
     if (url.endsWith("/health")) {
@@ -155,13 +155,15 @@ test("live mode keeps /models and /chat active when M1b /conversations returns 4
   await store.initialize();
 
   assert.equal(client.usingMockFallback, false);
-  assert.equal(client.usingConversationsFallback, true);
   assert.equal(store.state.selectedModel, "qwen3:4b");
+  // No silent fallback: the history error is visible and no simulated history appears.
+  assert.equal(store.state.conversationsError?.code, "NOT_FOUND");
+  assert.deepEqual(store.state.conversations, []);
 
   await store.sendMessage("Hello live M1 backend");
   assert.equal(liveChatCalls, 1);
   assert.equal(store.state.messages[1].content, "Live M1 backend answer!");
-  assert.equal(store.state.conversations.length, 1);
+  assert.deepEqual(store.state.conversations, []);
 });
 
 test("all API_CONTRACT.md error codes map to distinct user-friendly messages without echoing private text", async () => {

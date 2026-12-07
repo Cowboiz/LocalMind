@@ -27,7 +27,8 @@ class APIRequestMiddleware:
             await rejection(scope, receive, send)
             return
 
-        # Buffer only bytes within the limit so routes that ignore bodies are covered too.
+        media_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        # Buffer only valid bytes so routes that ignore bodies are covered too.
         body = bytearray()
         while True:
             message = await receive()
@@ -36,6 +37,12 @@ class APIRequestMiddleware:
             chunk = message.get("body", b"")
             if len(body) + len(chunk) > self.max_bytes:
                 await self._payload_too_large()(scope, receive, send)
+                return
+            if chunk and media_type != "application/json":
+                rejection = error_response(
+                    415, "UNSUPPORTED_MEDIA_TYPE", "Send Content-Type: application/json."
+                )
+                await rejection(scope, receive, send)
                 return
             body.extend(chunk)
             if not message.get("more_body", False):
@@ -67,12 +74,6 @@ class APIRequestMiddleware:
         if (len(length), length) > (len(limit), limit):
             return self._payload_too_large()
 
-        has_body = content_length != "0" or "transfer-encoding" in headers
-        media_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if has_body and media_type != "application/json":
-            return error_response(
-                415, "UNSUPPORTED_MEDIA_TYPE", "Send Content-Type: application/json."
-            )
         return None
 
     def _payload_too_large(self) -> JSONResponse:

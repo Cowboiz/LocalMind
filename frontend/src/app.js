@@ -4,7 +4,8 @@
 
 import { LocalMindApiClient, normalizeConnectionMode } from "./api.js";
 import { MockBackend } from "./mockBackend.js";
-import { ChatStore, MAX_MESSAGE_LENGTH } from "./store.js";
+import { ChatStore, conversationTitle, MAX_MESSAGE_LENGTH } from "./store.js";
+import { createUrlNavigation } from "./navigation.js";
 import {
   basenameFromPath,
   escapeHtml,
@@ -39,6 +40,25 @@ const STARTER_PROMPTS = [
   },
 ];
 
+const urlNavigation = createUrlNavigation(window);
+
+/**
+ * Cross-tab deletion notices over the native BroadcastChannel (same origin only, in-browser, no
+ * server round trip). Messages carry only { type, conversationId } — never content.
+ */
+function createTabBroadcast() {
+  if (typeof BroadcastChannel !== "function") return null;
+  const channel = new BroadcastChannel("localmind-conversations");
+  return {
+    post: (message) => channel.postMessage(message),
+    subscribe(handler) {
+      const listener = (event) => handler(event.data);
+      channel.addEventListener("message", listener);
+      return () => channel.removeEventListener("message", listener);
+    },
+  };
+}
+
 function createStoreFromBrowserSession() {
   let savedMode = "live";
   let savedToken = "";
@@ -62,7 +82,19 @@ function createStoreFromBrowserSession() {
     mockBackend,
   });
 
-  return { store: new ChatStore(apiClient), savedToken };
+  // Before this fix the open conversation id was kept in localStorage, which every tab shares
+  // (last tab wins on reload). Drop those stale ids; the URL is now the per-tab source of truth.
+  try {
+    localStorage.removeItem("localmind_active_conversation:live");
+    localStorage.removeItem("localmind_active_conversation:mock");
+  } catch {
+    // Ignore storage access errors
+  }
+  const store = new ChatStore(apiClient, {
+    navigation: urlNavigation,
+    broadcast: createTabBroadcast(),
+  });
+  return { store, savedToken };
 }
 
 function mountApp() {
@@ -157,9 +189,23 @@ function mountApp() {
   }
 
   function renderConversationList(state) {
-    els.convCountBadge.textContent = String(state.conversations.length);
+    els.convCountBadge.textContent = String(state.totalConversations);
+    els.conversationList.setAttribute("aria-busy", String(state.isLoadingConversations));
 
-    if (state.isLoadingConversations) {
+    if (state.conversationsError) {
+      els.conversationList.innerHTML = `
+        <div class="sidebar-empty" role="alert">
+          History could not be loaded (${escapeHtml(state.conversationsError.code)}).<br />
+          ${escapeHtml(state.conversationsError.message)}
+          <div class="confirm-actions">
+            <button type="button" class="ghost-mini-btn" data-action="retry-list">Retry</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (state.isLoadingConversations && state.conversations.length === 0) {
       els.conversationList.innerHTML = `
         <div class="skeleton-block"></div>
         <div class="skeleton-block"></div>
@@ -238,12 +284,21 @@ function mountApp() {
           </div>
         `;
       })
-      .join("");
+      .join("") +
+      (state.conversations.length < state.totalConversations
+        ? `
+        <div class="confirm-actions">
+          <button type="button" class="ghost-mini-btn" data-action="load-more"
+            ${state.isLoadingConversations ? "disabled" : ""}>
+            Load older (${state.totalConversations - state.conversations.length})
+          </button>
+        </div>
+      `
+        : "");
   }
 
   function renderHeaderAndControls(state) {
-    const activeConv = state.conversations.find((c) => c.id === state.activeConversationId);
-    els.activeTitle.textContent = activeConv ? activeConv.title : "New Conversation";
+    els.activeTitle.textContent = conversationTitle(state);
 
     els.mockBannerPill.hidden = !state.usingMockFallback;
     if (state.usingMockFallback) {
@@ -365,7 +420,6 @@ function mountApp() {
       activeId: state.activeConversationId,
       msgIds: state.messages.map((m) => m.id),
       pendingId: state.pendingUserMessage?.id || null,
-      isSending: state.isSending,
       mode: state.mode,
       mock: state.usingMockFallback,
     });
@@ -375,7 +429,9 @@ function mountApp() {
     }
     lastRenderedSignature = signature;
 
-    els.viewport.setAttribute("aria-busy", String(state.isLoadingMessages || state.isSending));
+    // The typing indicator belongs to the conversation the pending request was sent to only.
+    const isGeneratingHere = Boolean(state.pendingUserMessage);
+    els.viewport.setAttribute("aria-busy", String(state.isLoadingMessages || isGeneratingHere));
 
     if (state.isLoadingMessages) {
       els.viewport.innerHTML = `
@@ -391,6 +447,17 @@ function mountApp() {
     const allMessages = state.pendingUserMessage
       ? [...state.messages, state.pendingUserMessage]
       : state.messages;
+
+    if (allMessages.length === 0 && state.activeConversationId) {
+      // A saved conversation whose messages could not be loaded (backend down): not a new chat.
+      els.viewport.innerHTML = `
+        <div class="empty-state">
+          <h3 class="empty-title">This conversation could not be loaded</h3>
+          <p class="empty-subtitle">It is still saved. Use Retry above once the local API is reachable.</p>
+        </div>
+      `;
+      return;
+    }
 
     if (allMessages.length === 0) {
       const modeTitle =
@@ -456,7 +523,7 @@ function mountApp() {
       })
       .join("");
 
-    const typingHtml = state.isSending
+    const typingHtml = isGeneratingHere
       ? `
         <div class="message-row is-assistant" aria-label="Assistant is generating a response">
           <div class="typing-indicator">
@@ -531,6 +598,10 @@ function mountApp() {
       store.confirmDeleteConversation(convId);
     } else if (action === "cancel-delete") {
       store.cancelDeleteConversation();
+    } else if (action === "retry-list") {
+      store.loadConversations();
+    } else if (action === "load-more") {
+      store.loadMoreConversations();
     }
   });
 
@@ -603,7 +674,23 @@ function mountApp() {
     }
   });
 
+  // Back/forward (and manual edits of the #conversation= fragment) open what the URL names.
+  // Both events can fire for one traversal; navigateTo is idempotent.
+  const followUrl = () => {
+    urlNavigation.cleanInvalid();
+    store.navigateTo(urlNavigation.read());
+  };
+  window.addEventListener("popstate", followUrl);
+  window.addEventListener("hashchange", followUrl);
+
+  // Coming back to this tab: catch up on changes a missed broadcast would have told us about
+  // (one list request + one messages request; no background polling).
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") store.revalidate();
+  });
+
   render(store.state);
+  urlNavigation.cleanInvalid();
   store.initialize();
 }
 

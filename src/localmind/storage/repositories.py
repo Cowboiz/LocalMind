@@ -24,6 +24,11 @@ class Conversation:
 
 
 @dataclass(frozen=True)
+class ConversationSummary(Conversation):
+    message_count: int
+
+
+@dataclass(frozen=True)
 class Message:
     id: str
     role: Literal["user", "assistant"]
@@ -57,6 +62,31 @@ class ConversationRepository:
         if row is None:
             raise ConversationNotFoundError
         return Conversation(**row)
+
+    def messages(self, conversation_id: str) -> list[Message]:
+        with closing(connect(self._path)) as connection, connection:
+            connection.execute("BEGIN")
+            self._get(connection, conversation_id)
+            rows = connection.execute(
+                """
+                SELECT id, role, mode, content,
+                       CASE WHEN role = 'assistant' THEN model END AS model,
+                       created_at
+                FROM messages WHERE conversation_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (conversation_id,),
+            ).fetchall()
+        return [Message(**row) for row in rows]
+
+    def delete(self, conversation_id: str) -> None:
+        with closing(connect(self._path)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            deleted = connection.execute(
+                "DELETE FROM conversations WHERE id = ?", (conversation_id,)
+            )
+            if deleted.rowcount == 0:
+                raise ConversationNotFoundError
 
     def recent_messages(self, conversation_id: str, limit: int) -> list[Message]:
         with closing(connect(self._path)) as connection, connection:
@@ -121,3 +151,22 @@ class ConversationRepository:
                 ],
             )
         return ChatExchange(conversation_id, assistant_id, created_at)
+
+    def list_page(self, limit: int, offset: int) -> tuple[list[ConversationSummary], int]:
+        with closing(connect(self._path)) as connection, connection:
+            connection.execute("BEGIN")
+            total: int = connection.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
+            if offset >= total:
+                return [], total
+            rows = connection.execute(
+                """
+                SELECT c.id, c.title, c.created_at, c.updated_at,
+                       (SELECT COUNT(*) FROM messages WHERE conversation_id = c.id)
+                           AS message_count
+                FROM conversations AS c
+                ORDER BY c.updated_at DESC, c.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ).fetchall()
+        return [ConversationSummary(**row) for row in rows], total

@@ -133,8 +133,6 @@ export class LocalMindApiClient {
 
     // usingMockFallback is true only when the user explicitly selected mock mode.
     this.usingMockFallback = this.connectionMode === "mock";
-    // Live backend without the M1b /conversations routes: history is unavailable (no fake data).
-    this.usingConversationsFallback = this.connectionMode === "mock";
     this.fallbackReason = this.connectionMode === "mock" ? "Mock mode selected" : null;
   }
 
@@ -142,11 +140,9 @@ export class LocalMindApiClient {
     this.connectionMode = normalizeConnectionMode(mode);
     if (this.connectionMode === "mock") {
       this.usingMockFallback = true;
-      this.usingConversationsFallback = true;
       this.fallbackReason = "Mock mode selected";
     } else {
       this.usingMockFallback = false;
-      this.usingConversationsFallback = false;
       this.fallbackReason = null;
     }
   }
@@ -277,28 +273,15 @@ export class LocalMindApiClient {
     if (this.connectionMode === "mock") {
       return this.mockBackend.listConversations({ limit, offset });
     }
-    if (this.usingConversationsFallback) {
-      return { items: [], total: 0 };
-    }
-
     const params = new URLSearchParams({
       limit: String(limit),
       offset: String(offset),
     });
 
-    try {
-      return await this._request(`/conversations?${params.toString()}`, {
-        timeoutMs: this.defaultTimeoutMs,
-      });
-    } catch (err) {
-      if (err instanceof LocalMindApiError && err.status === 404 && !err.isNetworkError) {
-        // Live backend is up but the M1b /conversations routes are not mounted yet.
-        // History is reported as empty; no simulated data is ever returned.
-        this.usingConversationsFallback = true;
-        return { items: [], total: 0 };
-      }
-      throw err;
-    }
+    // Live mode: every failure (including 404) is surfaced; history is never simulated.
+    return this._request(`/conversations?${params.toString()}`, {
+      timeoutMs: this.defaultTimeoutMs,
+    });
   }
 
   async getConversationMessages(conversationId) {

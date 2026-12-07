@@ -14,7 +14,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from localmind import __version__
 from localmind.api.errors import register_error_handlers
 from localmind.api.middleware import APIRequestMiddleware
-from localmind.api.routes import chat, health
+from localmind.api.routes import chat, conversations, health
 from localmind.config import Settings
 from localmind.llm.ollama_client import LLMClient, OllamaClient
 from localmind.services.chat_service import ChatService
@@ -68,6 +68,7 @@ def create_app(settings: Settings | None = None, llm_client: LLMClient | None = 
     )
     app.state.settings = settings
     app.state.llm_client = llm_client
+    app.state.conversation_repository = repository
     app.state.chat_service = ChatService(
         repository,
         llm_client,
@@ -86,4 +87,5 @@ def create_app(settings: Settings | None = None, llm_client: LLMClient | None = 
     register_error_handlers(app)
     app.include_router(health.router, prefix=API_PREFIX)
     app.include_router(chat.router, prefix=API_PREFIX)
+    app.include_router(conversations.router, prefix=API_PREFIX)
     return app

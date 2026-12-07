@@ -47,6 +47,34 @@ class ChatResponse(BaseModel):
     created_at: str
 
 
+class ConversationSummaryResponse(BaseModel):
+    id: str
+    title: str
+    message_count: int
+    created_at: str
+    updated_at: str
+
+
+class ConversationListResponse(BaseModel):
+    items: list[ConversationSummaryResponse]
+    total: int
+
+
+class MessageResponse(BaseModel):
+    id: str
+    role: Literal["user", "assistant"]
+    mode: Literal["chat", "rag", "code_explain", "code_review"]
+    content: str
+    model: str | None
+    citations: list[CitationResponse] = Field(default_factory=list)
+    created_at: str
+
+
+class MessagesResponse(BaseModel):
+    conversation_id: str
+    items: list[MessageResponse]
+
+
 class ModelResponse(BaseModel):
     name: str
     size_bytes: int

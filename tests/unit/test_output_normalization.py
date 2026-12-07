@@ -72,3 +72,17 @@ def test_code_tags_do_not_open_or_close_reasoning_blocks() -> None:
 def test_unmatched_inline_backtick_leaves_following_tag_in_prose() -> None:
     content = "Answer ` with a literal backtick<think>private</think>"
     assert normalize_model_output(content, "qwen3:4b") == "Answer ` with a literal backtick"
+
+
+@pytest.mark.parametrize("model", ["qwen3:4b", "qwen2.5:7b-instruct"])
+def test_legitimate_role_labels_and_transcripts_are_kept(model: str) -> None:
+    """No broad label filter: a transcript or code example the user asked for must survive.
+
+    Unwanted role labels from a model are steered by the system prompt (best effort), not by
+    deleting text that may be legitimate.
+    """
+    content = (
+        "Example dialogue:\nUser: What is 2+2?\nAssistant: 4\n\n"
+        "```python\nprint('User:', name)\nprint('Assistant:', reply)\n```"
+    )
+    assert normalize_model_output(content, model) == content
