@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from localmind.config import Settings, is_loopback_host
-from tests.conftest import make_settings
+from tests.conftest import TEST_TOKEN, make_settings
 
 
 @pytest.mark.parametrize("host", ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "::1"])
@@ -80,7 +80,9 @@ def test_malformed_ollama_url_rejected(url: str) -> None:
 
 
 def test_valid_approved_dirs(tmp_path: Path) -> None:
-    settings = make_settings(approved_dirs={"notes": tmp_path, "work_specs-2": tmp_path})
+    settings = make_settings(
+        approved_dirs={"notes": tmp_path, "work_specs-2": tmp_path}, api_token=TEST_TOKEN
+    )
     assert settings.approved_dirs["notes"] == tmp_path
 
 
@@ -103,7 +105,7 @@ def test_invalid_directory_id_rejected(dir_id: str, tmp_path: Path) -> None:
 
 def test_missing_approved_dirs_reported(tmp_path: Path) -> None:
     missing = tmp_path / "unplugged"
-    settings = make_settings(approved_dirs={"ok": tmp_path, "gone": missing})
+    settings = make_settings(approved_dirs={"ok": tmp_path, "gone": missing}, api_token=TEST_TOKEN)
     assert settings.missing_approved_dirs() == {"gone": missing}
 
 
@@ -114,6 +116,7 @@ def test_reads_environment_variables(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11500")
     monkeypatch.setenv("LOCALMIND_CHAT_MODEL", "llama3.1:8b")
     monkeypatch.setenv("LOCALMIND_MAX_REQUEST_BYTES", "4096")
+    monkeypatch.setenv("LOCALMIND_API_TOKEN", TEST_TOKEN)
 
     settings = Settings(_env_file=None)  # type: ignore[call-arg]
 

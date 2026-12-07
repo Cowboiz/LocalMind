@@ -5,12 +5,23 @@ Base URL: `http://127.0.0.1:8000/api/v1` · Format: JSON (UTF-8) · Bound to loo
 ## Conventions
 
 - Requests with a body must send `Content-Type: application/json` (else `415`).
-- Optional header `X-LocalMind-Token: <token>` — required only if `LOCALMIND_API_TOKEN` is set (else `401`).
+- Header `X-LocalMind-Token: <token>` — required if `LOCALMIND_API_TOKEN` is set (else `401`).
   An empty token disables auth (the server logs a startup warning); a whitespace-only token is a config error.
+  **When `LOCALMIND_APPROVED_DIRS` is non-empty the token is mandatory**: the API does not start without it.
+- Browser policy for state-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`), on the API and on the
+  frontend proxy: an `Origin` header, if present, must exactly equal a trusted origin (`null` never is);
+  a `Sec-Fetch-Site` header, if present, must be `same-origin` or `none` (`same-site` and `cross-site`
+  are rejected). Otherwise `403 FORBIDDEN_ORIGIN`, before the token check and before any route runs.
+  Requests with neither header (CLI, the proxy after validation) are governed by the token alone.
+  Trusted origins: API = `LOCALMIND_TRUSTED_ORIGINS` (empty by default); proxy = its own
+  `http://127.0.0.1:<port>` and `http://localhost:<port>`. No CORS headers are ever sent.
+- Frontend proxy (`frontend/server.mjs`): exactly one `Host: 127.0.0.1:<port>` or `localhost:<port>`
+  (else `400 INVALID_HOST`, nothing forwarded); it forwards only `Accept`, `Content-Type`,
+  `Content-Length` and `X-LocalMind-Token`.
 - Request bodies are limited to `LOCALMIND_MAX_REQUEST_BYTES` (default 262144 = 256 KiB). The limit is
   checked before parsing: a larger `Content-Length`, or a chunked body that grows past the limit,
   returns `413 PAYLOAD_TOO_LARGE` with `details.max_bytes`. An invalid `Content-Length` returns `400`.
-- Guard order for `/api/v1/*`: Host (`400`, plain text from TrustedHost) → token (`401`) →
+- Guard order for `/api/v1/*`: Host (`400`, plain text from TrustedHost) → browser origin (`403`) → token (`401`) →
   body size (`400`/`413`) → content type (`415`) → validation (`400`).
   `415` applies only when the request actually carries body bytes, so `GET`/`DELETE` (and an empty
   chunked body) need no `Content-Type`; any non-empty body must be `application/json`.
@@ -28,7 +39,9 @@ Base URL: `http://127.0.0.1:8000/api/v1` · Format: JSON (UTF-8) · Bound to loo
 |------|------|------|
 | 400 | `VALIDATION_ERROR` | Body/query invalid |
 | 400 | `MODEL_NOT_FOUND` | Model named in the request is not installed in Ollama |
+| 400 | `INVALID_HOST` | Frontend proxy: missing, duplicated or foreign `Host` header |
 | 401 | `UNAUTHORIZED` | Token missing/wrong |
+| 403 | `FORBIDDEN_ORIGIN` | State-changing request from an untrusted `Origin` or a cross-/same-site `Sec-Fetch-Site` |
 | 403 | `PATH_NOT_ALLOWED` | Path outside approved dirs, bad extension, symlink escape |
 | 404 | `NOT_FOUND` | Resource id unknown |
 | 409 | `JOB_ALREADY_RUNNING` | Index job already running for that directory |

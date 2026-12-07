@@ -5,7 +5,14 @@ import { LocalMindApiClient } from "../src/api.js";
 import { MockBackend } from "../src/mockBackend.js";
 import { ChatStore } from "../src/store.js";
 import { escapeHtml, renderMessageHtml } from "../src/format.js";
-import { handleFrontendRequest, resolveSafeStaticPath } from "../server.mjs";
+import { createFrontendHandler, resolveSafeStaticPath, validateUpstreamUrl } from "../server.mjs";
+
+const handleFrontendRequest = createFrontendHandler(validateUpstreamUrl("http://127.0.0.1:8000"));
+/** A minimal request as Node's http server delivers it (valid Host, local port 4173). */
+const localRequest = (url) => ({
+  url, method: "GET", headers: { host: "127.0.0.1:4173" },
+  rawHeaders: ["Host", "127.0.0.1:4173"], socket: { localPort: 4173 },
+});
 
 function makeTestStore({ seed = false } = {}) {
   const mockBackend = new MockBackend({ latencyMs: 0, seed });
@@ -131,11 +138,11 @@ test("Frontend static handler serves index.html and blocks path traversal", asyn
     },
   };
 
-  await handleFrontendRequest({ url: "/" }, mockRes);
+  await handleFrontendRequest(localRequest("/"), mockRes);
   assert.equal(statusCode, 200);
   assert.match(headers["content-type"], /text\/html/);
   assert.match(body.toString("utf8"), /LocalMind/);
 
-  await handleFrontendRequest({ url: "/..%2f.env" }, mockRes);
+  await handleFrontendRequest(localRequest("/..%2f.env"), mockRes);
   assert.equal(statusCode, 403);
 });

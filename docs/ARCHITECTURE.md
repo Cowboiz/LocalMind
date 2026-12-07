@@ -428,7 +428,8 @@ CREATE TABLE citations (
 | Reading files outside approved folders (path traversal, `..`, symlinks/junctions, UNC paths) | `PathGuard`: `Path(p).resolve(strict=True)` then `is_relative_to(approved_root.resolve())`; reject UNC (`\\\\server`) and device paths (`\\\\?\\`); API takes `directory_id`, not raw paths, for indexing; extension allowlist; per-file size limit (default 50 MB) |
 | Approved list widened via API/LLM | Approved dirs come only from `.env`; read-only endpoint lists them |
 | Data leaving the machine | API binds `127.0.0.1`; `OLLAMA_BASE_URL` must resolve to loopback (startup check, override requires explicit `LOCALMIND_ALLOW_REMOTE_OLLAMA=true`); Chroma `anonymized_telemetry=False`; FastAPI OpenTelemetry disabled explicitly; frontend loads no third-party scripts and has no telemetry |
-| Malicious website calling local API (CSRF / DNS rebinding) | `TrustedHostMiddleware` (`localhost`, `127.0.0.1`); require `Content-Type: application/json`; no CORS; optional `X-LocalMind-Token` from `.env` (startup warning when unset: any local process can call the API; whitespace-only tokens rejected) |
+| Malicious website calling local API (CSRF / DNS rebinding) | **Host:** API `TrustedHostMiddleware` (`localhost`, `127.0.0.1`); frontend proxy accepts exactly one `Host` equal to `127.0.0.1:<port>`/`localhost:<port>` of the port it listens on (`400 INVALID_HOST`, nothing forwarded; `X-Forwarded-Host` ignored). **Origin:** state-changing methods need an exact trusted `Origin` (if sent; `null` rejected) and `Sec-Fetch-Site` `same-origin`/`none` (if sent) → else `403 FORBIDDEN_ORIGIN`, enforced by the proxy (its own origins) and by the API (`LOCALMIND_TRUSTED_ORIGINS`, empty by default); the proxy forwards only `Accept`, `Content-Type`, `Content-Length`, `X-LocalMind-Token`. **Token:** `X-LocalMind-Token` (constant-time compare), **mandatory when approved dirs are configured** (startup fails without it), optional for chat-only development (startup warning). JSON-only bodies; no CORS. Security Gate A, 2026-12-07 (audit F1, F2, F3, F7) |
+| Proxy forwarding data off-machine | `LOCALMIND_API_URL` must be `http://` + `127.0.0.1`/`localhost`/`[::1]` + explicit port, no credentials/path/query/fragment; `localhost` is always connected as `127.0.0.1`; invalid → frontend server exits with a configuration error that never echoes the URL |
 | Oversized request bodies (memory exhaustion) | `APIRequestMiddleware` rejects `Content-Length` > `LOCALMIND_MAX_REQUEST_BYTES` and stops reading chunked bodies at the limit → `413 PAYLOAD_TOO_LARGE` |
 | User mistaking simulated answers for real ones | Frontend mock mode is opt-in only; live failures never fall back to mock |
 | XSS from model output | `format.js` escapes every text segment before applying the small markdown subset; no `eval`, no dynamic `href` |
@@ -457,12 +458,13 @@ LOCALMIND_CHUNK_OVERLAP=150
 LOCALMIND_TOP_K=5
 LOCALMIND_MAX_DISTANCE=0.6
 LOCALMIND_MAX_FILE_MB=50
-LOCALMIND_API_TOKEN=            # optional; empty = no auth (startup warning)
+LOCALMIND_API_TOKEN=            # required if LOCALMIND_APPROVED_DIRS is set; else optional (warning)
+LOCALMIND_TRUSTED_ORIGINS=[]    # exact origins for direct browser calls to the API (normally none)
 LOCALMIND_MAX_REQUEST_BYTES=262144   # body limit for /api/v1/* (413 above it)
 
 # frontend/server.mjs
 FRONTEND_PORT=4173
-LOCALMIND_API_URL=http://127.0.0.1:8000
+LOCALMIND_API_URL=http://127.0.0.1:8000   # loopback http only, explicit port (validated at startup)
 ```
 
 ## 9. Repository Structure

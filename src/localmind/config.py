@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     data_dir: Path = Path("data")
     api_token: SecretStr = SecretStr("")
     max_request_bytes: int = Field(default=262144, gt=0)
+    # Exact browser origins allowed to make state-changing calls *directly* to the API (JSON list).
+    # Empty by default: the browser UI goes through frontend/server.mjs, which validates the
+    # origin itself and does not forward it.
+    trusted_origins: list[str] = Field(default_factory=list)
 
     @field_validator("api_token")
     @classmethod
@@ -80,6 +84,29 @@ class Settings(BaseSettings):
                 )
         return value
 
+    @field_validator("trusted_origins")
+    @classmethod
+    def validate_trusted_origins(cls, value: list[str]) -> list[str]:
+        origins = []
+        for origin in value:
+            parts = urlsplit(origin)
+            exact = f"{parts.scheme}://{parts.netloc}"
+            if (
+                parts.scheme != "http"
+                or not parts.hostname
+                or not is_loopback_host(parts.hostname)
+                or parts.port is None
+                or parts.username is not None
+                or parts.password is not None
+                or origin != exact
+            ):
+                raise ValueError(
+                    "LOCALMIND_TRUSTED_ORIGINS entries must be exact loopback origins such as "
+                    "http://127.0.0.1:4173 (scheme, host and port only)."
+                )
+            origins.append(exact.lower())
+        return origins
+
     @field_validator("ollama_base_url")
     @classmethod
     def validate_ollama_url_format(cls, value: str) -> str:
@@ -96,6 +123,18 @@ class Settings(BaseSettings):
                 f"OLLAMA_BASE_URL points to a non-local host ({host!r}). LocalMind keeps "
                 "data on this machine by default. Use http://127.0.0.1:11434, or set "
                 "LOCALMIND_ALLOW_REMOTE_OLLAMA=true if you accept sending data to that host."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def require_token_for_document_access(self) -> "Settings":
+        # Document access must never be anonymous: fail at startup, before any database or
+        # document is opened. Chat-only development (no approved dirs) keeps the token optional.
+        if self.approved_dirs and not self.api_token.get_secret_value():
+            raise ValueError(
+                "LOCALMIND_APPROVED_DIRS is set, so LOCALMIND_API_TOKEN is required. Set a long "
+                "random token in .env (see README: API token) and enter the same token in the "
+                "UI's Connection Settings."
             )
         return self
 

@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from localmind.api.main import create_app
-from tests.conftest import FakeLLMClient, make_settings
+from tests.conftest import TEST_TOKEN, FakeLLMClient, make_settings
 
 
 def _app_with_test_routes() -> FastAPI:
@@ -50,7 +50,7 @@ def test_unhandled_error_is_generic_500() -> None:
 def test_missing_approved_dir_logs_warning(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    settings = make_settings(approved_dirs={"gone": tmp_path / "unplugged"})
+    settings = make_settings(approved_dirs={"gone": tmp_path / "unplugged"}, api_token=TEST_TOKEN)
 
     with caplog.at_level(logging.WARNING):
         create_app(settings=settings, llm_client=FakeLLMClient())

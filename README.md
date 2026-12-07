@@ -23,7 +23,7 @@ web UI with explicit Live/Mock modes. **M1b**: conversation history — list, re
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
-Copy-Item .env.example .env   # then edit LOCALMIND_APPROVED_DIRS
+Copy-Item .env.example .env   # chat works as is; approved dirs need an API token (below)
 ollama pull qwen2.5:7b-instruct
 ollama pull bge-m3
 ```
@@ -71,4 +71,22 @@ cd frontend; npm test  # frontend tests (node --test)
 - A non-loopback `OLLAMA_BASE_URL` is refused at startup unless explicitly allowed.
 - Request bodies are capped (`LOCALMIND_MAX_REQUEST_BYTES`, default 256 KiB → HTTP 413).
 - Set `LOCALMIND_API_TOKEN` to require `X-LocalMind-Token` (otherwise any local process can call the API).
+  It is **mandatory** once `LOCALMIND_APPROVED_DIRS` is set: the API refuses to start without it.
+- The frontend server answers only to `Host: 127.0.0.1:<port>` / `localhost:<port>` (DNS-rebinding
+  protection), rejects state-changing API calls from any other page origin (`403`), and proxies
+  only to a loopback `LOCALMIND_API_URL`. Open the UI as `http://127.0.0.1:4173` or
+  `http://localhost:4173`.
+
+### API token setup
+
+```powershell
+# 1. Generate a token (prints it once; nothing is stored by this command)
+.\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+# 2. Put it in .env (git-ignored):  LOCALMIND_API_TOKEN=<the value>
+# 3. Restart the API: .\scripts\run_api.ps1
+# 4. In the UI: Connection Settings -> API token -> paste the same value
+#    (kept in this tab's sessionStorage only; the proxy forwards it, never adds one itself)
+# CLI check:
+curl.exe -H "X-LocalMind-Token: <the value>" http://127.0.0.1:8000/api/v1/conversations
+```
 

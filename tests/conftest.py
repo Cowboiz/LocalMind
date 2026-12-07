@@ -21,6 +21,7 @@ ENV_VARS = [
     "LOCALMIND_HISTORY_MAX_CHARS",
     "LOCALMIND_API_TOKEN",
     "LOCALMIND_MAX_REQUEST_BYTES",
+    "LOCALMIND_TRUSTED_ORIGINS",
 ]
 
 
@@ -30,6 +31,10 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempP
     for name in ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
+
+
+# Synthetic credential for tests only (never a real token).
+TEST_TOKEN = "synthetic-test-token-0123456789"  # noqa: S105
 
 
 class FakeLLMClient:

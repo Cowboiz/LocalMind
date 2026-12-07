@@ -1,4 +1,8 @@
-"""Validate API request headers and bound body reads before routing."""
+"""Validate API request headers and bound body reads before routing.
+
+Order: browser-origin policy (403) -> token (401) -> body size/type (413/415). The Host header
+is checked earlier by TrustedHostMiddleware (400).
+"""
 
 from hmac import compare_digest
 
@@ -8,13 +12,24 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from localmind.api.errors import error_response
 
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+ALLOWED_FETCH_SITES = frozenset({"same-origin", "none"})
+
 
 class APIRequestMiddleware:
-    def __init__(self, app: ASGIApp, path_prefix: str, api_token: bytes, max_bytes: int) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        path_prefix: str,
+        api_token: bytes,
+        max_bytes: int,
+        trusted_origins: frozenset[str] = frozenset(),
+    ) -> None:
         self.app = app
         self.path_prefix = path_prefix
         self.api_token = api_token
         self.max_bytes = max_bytes
+        self.trusted_origins = trusted_origins
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or not scope["path"].startswith(self.path_prefix):
@@ -22,7 +37,7 @@ class APIRequestMiddleware:
             return
 
         headers = Headers(scope=scope)
-        rejection = self._check_headers(headers)
+        rejection = self._check_browser(scope["method"], headers) or self._check_headers(headers)
         if rejection is not None:
             await rejection(scope, receive, send)
             return
@@ -59,6 +74,30 @@ class APIRequestMiddleware:
             return replay
 
         await self.app(scope, receive_body, send)
+
+    def _check_browser(self, method: str, headers: Headers) -> JSONResponse | None:
+        """Reject state-changing requests a browser sends on behalf of another site.
+
+        Origin (if present) must be an exact trusted origin; "null" never is. Sec-Fetch-Site (if
+        present) must be same-origin or none. A request with neither header is a non-browser
+        client: it is not trusted for that reason, the token check below still applies.
+        """
+        if method.upper() in SAFE_METHODS:
+            return None
+        origins = headers.getlist("origin")
+        sites = headers.getlist("sec-fetch-site")
+        if (
+            len(origins) > 1
+            or len(sites) > 1
+            or (origins and origins[0].strip().lower() not in self.trusted_origins)
+            or (sites and sites[0].strip().lower() not in ALLOWED_FETCH_SITES)
+        ):
+            return error_response(
+                403,
+                "FORBIDDEN_ORIGIN",
+                "Cross-origin request rejected. Use the LocalMind page on this machine.",
+            )
+        return None
 
     def _check_headers(self, headers: Headers) -> JSONResponse | None:
         supplied = headers.get("X-LocalMind-Token", "").encode("utf-8")

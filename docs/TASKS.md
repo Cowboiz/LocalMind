@@ -157,6 +157,20 @@ a conversation continues it; restart keeps history (verified by the smoke test).
 Learning note: `docs/LEARNING_M1B.md`. Manual check in your own Chrome/Edge still recommended
 before closing M1b (steps in the M1b report).
 
+## Security Gate A — Access control (pre-M2 audit) · 2026-12-07 (uncommitted, awaiting review)
+
+- [x] F1 Host validation in `frontend/server.mjs` (exact allowlist from the listening port; missing,
+      duplicated, foreign Host and absolute-form targets → `400`, upstream never reached)
+- [x] F2 Origin + `Sec-Fetch-Site` policy for state-changing calls on proxy and API (`403
+      FORBIDDEN_ORIGIN`), header allowlist on the proxy, no CORS
+- [x] F3 `LOCALMIND_API_TOKEN` mandatory when `LOCALMIND_APPROVED_DIRS` is set (fails at settings
+      validation, before any database is opened)
+- [x] F7 `LOCALMIND_API_URL` restricted to `http://` loopback with explicit port (fail closed)
+- [x] Tests: `tests/integration/test_access_control.py` (32), `frontend/tests/server_security.test.mjs`
+      (9, real HTTP + fake upstream); browser E2E 13/13 (send check skipped, no inference)
+- [ ] Remaining audit items (not in this gate): F4 proxy timeout/abort cleanup, F5 static allowlist,
+      F6 NTFS stream names, F8 `/docs` exposure, H1/H2; commit-author email before publishing
+
 ## M2 — Ingestion Core: PathGuard, Parsers, Chunker (≈ 1.5 days)
 
 No embeddings yet — pure, well-tested functions.

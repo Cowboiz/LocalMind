@@ -82,6 +82,7 @@ def create_app(settings: Settings | None = None, llm_client: LLMClient | None = 
         path_prefix=f"{API_PREFIX}/",
         api_token=api_token,
         max_bytes=settings.max_request_bytes,
+        trusted_origins=frozenset(settings.trusted_origins),
     )
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
     register_error_handlers(app)
