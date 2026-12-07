@@ -144,6 +144,102 @@ sequenceDiagram
   `grounded` / `citations` fields already exist. RagService (M4) reuses the repositories,
   prompt builder and LLM client.
 - **Privacy.** Logs contain ids, model name, timings and error types — never message text.
+- **Context assembly and grounding:** see §4.1c.
+
+### 4.1b Conversation management (feature M1b)
+
+```
+Browser (store.js)          frontend/server.mjs     FastAPI routes/conversations.py   ConversationRepository   SQLite
+ │ initialize()                   │                          │                              │                 │
+ │ GET /conversations?limit=50 ──▶│ proxy (+token header) ──▶│ list_page(limit, offset) ───▶│ BEGIN (read)    │
+ │                                │                          │                              │ COUNT(*) + page ORDER BY updated_at DESC, id DESC
+ │◀── {items,total} ──────────────│◀─────────────────────────│◀─────────────────────────────│ COMMIT          │
+ │ id in this tab's URL? (#conversation=<id>, id only)       │                              │                 │
+ │ GET /conversations/{id}/messages ────────────────────────▶│ messages(id) ───────────────▶│ BEGIN; exists?  │
+ │◀── {conversation_id, items}  (or 404 → new chat) ─────────│◀─────────────────────────────│ ORDER BY created_at, rowid
+ │ DELETE /conversations/{id} (after confirm) ──────────────▶│ delete(id) ─────────────────▶│ BEGIN IMMEDIATE │
+ │                                                           │                              │ DELETE conversations → CASCADE messages
+ │◀── 204 (404 = already gone) ──────────────────────────────│◀─────────────────────────────│ COMMIT          │
+```
+
+**Send vs. delete race.** `POST /chat` reads history, waits for Ollama, then
+`save_exchange` runs `UPDATE conversations … WHERE id=?` inside `BEGIN IMMEDIATE`; if a
+concurrent `DELETE` won, `rowcount == 0` → `ConversationNotFoundError` → `404`, nothing stored
+(SQLite serialises the two write transactions; the FK would also reject orphan inserts).
+
+**Frontend state rules (store.js).**
+- `_viewSeq` increases on every change of the visible conversation; a messages response for an
+  older view is dropped. `_listSeq` does the same for list requests (latest wins).
+- One chat request at a time (`isSending`). The user may switch conversations meanwhile; the
+  answer is appended only if the original view is still shown, otherwise the target is reloaded
+  from the server when reopened (no duplicate turn, never written into another conversation).
+- History errors are shown in the sidebar with Retry and do not block chat; live mode never
+  falls back to simulated history (the temporary M1 404 fallback was removed).
+- **Bug fixed 2026-12-07:** the id used to be kept in `localStorage`, which all tabs of the origin
+  share — the last tab to open a conversation decided what every other tab restored on reload
+  (A ↔ B swaps). Old keys `localmind_active_conversation:*` are removed at startup.
+
+**URL navigation lifecycle (per tab).** The open conversation lives in the tab's URL fragment,
+`#conversation=<uuid>` (`src/navigation.js`); the fragment is per tab, survives reload and is
+never sent to the server. Only the id is stored — never content.
+
+| Event | URL | View |
+|-------|-----|------|
+| Page load / reload with an id | unchanged | `initialize()` opens it **immediately**, in parallel with `/health`, `/models` and the list (skeleton + "Loading conversation…"), so a slow or failing backend never shows the New Conversation screen instead |
+| Click a conversation | `pushState` | load messages (`_viewSeq` guards stale responses) |
+| New chat gets its id from `POST /chat` | `replaceState` | — |
+| Back / forward (`popstate`, `hashchange`) | already changed | `navigateTo(id)`, idempotent (both events may fire) |
+| Malformed id | `replaceState` → cleared before any request | new chat, no error |
+| `404` (deleted / unknown id) | `replaceState` → cleared | new chat (quiet when it came from the URL) |
+| Network error / 5xx while restoring | **kept** | "could not be loaded" + Retry (Retry reloads the same id, no new history entry) |
+| Open conversation not in the first list page | kept | stays open; title from the list, else its first user message |
+
+**Cross-tab synchronization.** Deleting in one tab: the tab removes the conversation at once
+(list, count, URL if it was open) and posts `{type: "conversation-deleted", conversationId}` on a
+`BroadcastChannel("localmind-conversations")` (same origin, in-browser, no server, no content).
+Receiving tabs remove it from their list; only a tab that *shows* it clears its URL, returns to a
+new chat and shows a "Conversation deleted" notice — other tabs keep their conversation.
+Handling is idempotent (duplicate notices change nothing); a messages response for the deleted
+id is dropped by `_viewSeq`; a send to it that comes back `404` later is not reported twice and
+its text returns to the composer. Missed messages (tab asleep, browser without
+BroadcastChannel) are caught on `visibilitychange` → `store.revalidate()`: one list request and
+one messages request (picks up turns added elsewhere; `404` → same as a deletion notice;
+network errors stay quiet). No polling, WebSocket or SSE.
+
+Browser E2E (`frontend/e2e/browser_e2e.mjs`, opt-in) drives headless Edge/Chrome over the
+DevTools protocol against an isolated API + seeded temp database; `npm test` covers the same
+rules with simulated tabs.
+
+### 4.1c Context assembly, truncation and capability grounding
+
+Per request (`ChatService.send` → `prompts.build_chat_messages`):
+
+1. History is read **only** for the request's `conversation_id`
+   (`recent_messages(id, LOCALMIND_HISTORY_MAX_MESSAGES)`: `WHERE conversation_id = ?
+   ORDER BY created_at DESC, rowid DESC LIMIT n`, then reversed → oldest first; `rowid` keeps the
+   order deterministic when timestamps collide).
+2. Truncation keeps the **newest contiguous tail** that fits `LOCALMIND_HISTORY_MAX_CHARS`; it
+   may drop all history but never the system prompt or the new user message.
+3. Payload = `[system, …history (user/assistant, stored roles), user(new message)]`, sent with
+   `stream: false, think: false`; the provider's content is normalized (§4.1a) before it is
+   stored. The turn is saved to the same `conversation_id` it was read from (`404` if deleted).
+
+Regression tests with a capturing fake LLM (`tests/unit/test_chat_context.py`) prove isolation
+(A gets only A, B only B), order, the latest-message guarantee under truncation, that a late
+response is stored in its own conversation, and that prompts are not logged.
+
+**System prompt (best effort, not a security boundary).** States that LocalMind runs locally
+with no internet and no live data, must not state current weather/prices/news even as an
+estimate, should say when it does not know, and must not write role labels or the user's turns.
+There is no output filter for role labels: a broad regex would also delete legitimate
+transcripts and code (test `test_legitimate_role_labels_and_transcripts_are_kept`).
+
+**Application bug vs. model/runtime failure.** First prove the payload (fake LLM + the opt-in
+`scripts/eval_chat_context.py`, which checks every real request's payload and reports model
+recall/abstention rates separately). If the payload is right and the answer is wrong, it is
+not an application bug. Finding 2026-12-07 (qwen3:4b, synthetic A123/B456): payloads were
+correct in every run; the same payload answered correctly on **CPU** but often incorrectly on
+the **Vulkan** GPU backend (§11) — see `docs/LEARNING_M1B.md`.
 
 ### 4.2 Indexing job
 
@@ -238,6 +334,20 @@ before they are needed:
 | `003_indexing.sql` | Indexing (M3) | `documents`, `index_jobs` |
 
 (Numbers are assigned in the order features land; the table above is the expected order.)
+
+**Relationships used by M1b (no new migration):**
+
+```
+conversations (id PK, title, created_at, updated_at)
+      │ 1
+      │        ON DELETE CASCADE  (PRAGMA foreign_keys = ON on every connection)
+      ▼ N
+messages (id PK, conversation_id FK → conversations.id, role, mode, content, model, created_at)
+      index idx_messages_conv (conversation_id, created_at)
+```
+
+List order uses `conversations.updated_at` (set by every stored turn); message order uses
+`created_at` then `rowid` (a turn's user and assistant rows share one timestamp).
 Migrations are plain SQL, applied in filename order at startup inside a transaction, and the
 applied version is recorded in `schema_version`. Applied migration files are never edited —
 changes go in a new file.
@@ -365,7 +475,7 @@ LocalMind/
 ├── pyproject.toml                         ✅ deps, ruff, mypy, pytest config
 ├── .env.example                           ✅ (.env is git-ignored)
 ├── .gitignore                             ✅ runtime dirs anchored at root (/data/, /storage/ …)
-├── docs/  PRD.md ARCHITECTURE.md API_CONTRACT.md TASKS.md   ✅
+├── docs/  PRD.md ARCHITECTURE.md API_CONTRACT.md TASKS.md LEARNING_M1B.md   ✅
 ├── scripts/
 │   ├── run_api.ps1                        ✅
 │   ├── run_ollama_vulkan.ps1              ✅ Ollama with CUDA hidden (see §11)
@@ -377,7 +487,7 @@ LocalMind/
 │   │   ├── middleware.py                  ✅ token / body size / content-type guard
 │   │   ├── errors.py                      ✅ error envelope + exception handlers
 │   │   ├── deps.py  schemas.py            ✅
-│   │   └── routes/  health.py chat.py     ✅   conversations.py ⏳M1b  documents.py indexing.py ⏳M3  code.py ⏳M5
+│   │   └── routes/  health.py chat.py conversations.py ✅   documents.py indexing.py ⏳M3  code.py ⏳M5
 │   ├── services/  chat_service.py prompts.py ✅   rag_service.py ⏳M4  indexing_service.py ⏳M3  code_service.py ⏳M5
 │   ├── ingestion/  path_guard.py parsers.py chunker.py   ⏳M2
 │   ├── storage/
@@ -446,6 +556,15 @@ every shell command even with `--settings` allow-rules, so it cannot run tests u
 `CUDA_VISIBLE_DEVICES=-1`, optional `-ContextLength`), never overrides `OLLAMA_MODELS` (it reads
 the persisted User/Machine value when the terminal predates it), refuses to start when 11434 is
 already taken, and offers `-Backend Cuda|Auto` to re-test after updates.
+
+**Known quality issue on Vulkan (2026-12-07).** With identical payloads (205 prompt tokens,
+synthetic), qwen3:4b on the Vulkan backend often answered off-topic or garbled a code it had
+just been given (`A123` → `A122`; 0/4 at default sampling, off-topic at `temperature: 0`),
+while the **same request on CPU** (`options.num_gpu: 0`) was correct 4/4 and at `temperature: 0`
+(≈ 4× slower). Short prompts (85 tokens) were correct on both. This points at the Vulkan
+runtime on this machine, not at LocalMind's context assembly. Not changed without approval:
+options are testing a newer Ollama / NVIDIA driver (CUDA), CPU-only for quality-sensitive use,
+or another model.
 
 LocalMind needs no change for either backend; the model names are configuration
 (`LOCALMIND_CHAT_MODEL`, `LOCALMIND_EMBED_MODEL`) and LocalMind never pulls models. Remove the

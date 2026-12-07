@@ -9,7 +9,8 @@ See `docs/` for the [PRD](docs/PRD.md), [architecture](docs/ARCHITECTURE.md),
 ## Status
 
 **M1 Chat** + **M1.5 hardening**: chat with a local Ollama model, conversations stored in SQLite,
-web UI with explicit Live/Mock modes. Next: M1b (conversation history routes).
+web UI with explicit Live/Mock modes. **M1b**: conversation history — list, reopen, delete
+(with confirmation), restored after a page reload. Next: M2 (document ingestion).
 
 ## Requirements
 

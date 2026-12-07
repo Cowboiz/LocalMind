@@ -124,13 +124,38 @@ Claude Code review passed, human approval before merge.
 - [x] Antigravity recorded as unavailable for autonomous implementation; Claude is the frontend fallback
 - [x] Worker classifier: a finished run is never `unavailable` because its transcript mentions a marker
 
-## M1b — Chat History UI (≈ 0.5 day)
+## M1b — Chat History UI · ✅ implemented 2026-12-06 (uncommitted, awaiting review)
 
-- [ ] Routes: `GET /conversations`, `GET /conversations/{id}/messages`, `DELETE /conversations/{id}` per API_CONTRACT.md
-- [ ] Frontend sidebar (`frontend/`, already built against the contract): verify list/open/delete with
-      confirmation against the real routes; remove the "history unavailable on 404" path once routes exist
+- [x] Contract finalized first (API_CONTRACT.md "Conversations"): ordering, UUID4 path ids,
+      400/404, 204 delete with cascade, send-vs-delete rule; no new migration, no extra endpoint
+- [x] Routes `GET /conversations`, `GET /conversations/{id}/messages`, `DELETE /conversations/{id}`
+      (Codex; repository `list_page` / `messages` / `delete`, parameterized SQL, one transaction each)
+- [x] Middleware: `415` only when a body is actually present (empty chunked GET/DELETE allowed)
+- [x] Frontend (Claude): real list with paging ("Load older"), open/switch, delete with confirmation,
+      restore open conversation after reload, list error + Retry, stale-response guards,
+      one send at a time, switching while sending; M1 `/conversations` 404 fallback removed
+- [x] Fix (2026-12-07, manual browser test): reload restored the conversation of another tab —
+      the open id was in shared `localStorage`. Now per tab in the URL (`#conversation=<id>`),
+      with back/forward; regression tests with simulated tabs (not browser E2E)
+- [x] Fix (2026-12-07, real browser): reload showed New Conversation while `/health`/`/models` were
+      slow or the API was down — restore now starts at once, in parallel; a temporary failure keeps
+      the URL id with Retry; an open conversation beyond the first list page keeps its title
+- [x] Cross-tab deletion: `BroadcastChannel` (type + id only), idempotent; the tab showing it
+      clears its URL with a notice; `visibilitychange` revalidation catches missed events
+- [x] Context reliability: capturing-LLM tests (A/B isolation, order, truncation keeps the latest
+      message, late response stays in its conversation, no prompt logging); system prompt states
+      no live data / no role labels (best effort); `scripts/eval_chat_context.py` (opt-in, real Ollama)
+- [x] Tests: backend 198 total, frontend 48 total (`conversations.test.mjs`, simulated tabs)
+- [x] Real-browser E2E (`frontend/e2e/browser_e2e.mjs`, headless Edge, isolated API + temp DB):
+      14/14 (7/14 before the fix)
+- [x] Real Ollama HTTP smoke (synthetic data, temp DB, token on): 23/23 — not a browser E2E
+- [ ] Open (needs approval): qwen3:4b on the Vulkan backend mis-recalls with longer prompts while
+      the identical payload is correct on CPU (ARCHITECTURE.md §11) — runtime/model, not app
 
-**Acceptance:** list ordered by `updated_at` desc with paging; delete cascades messages; reopening a conversation continues it; **manual:** restart keeps history.
+**Acceptance:** list ordered by `updated_at` desc with paging; delete cascades messages; reopening
+a conversation continues it; restart keeps history (verified by the smoke test).
+Learning note: `docs/LEARNING_M1B.md`. Manual check in your own Chrome/Edge still recommended
+before closing M1b (steps in the M1b report).
 
 ## M2 — Ingestion Core: PathGuard, Parsers, Chunker (≈ 1.5 days)
 

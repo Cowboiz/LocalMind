@@ -12,6 +12,8 @@ Base URL: `http://127.0.0.1:8000/api/v1` · Format: JSON (UTF-8) · Bound to loo
   returns `413 PAYLOAD_TOO_LARGE` with `details.max_bytes`. An invalid `Content-Length` returns `400`.
 - Guard order for `/api/v1/*`: Host (`400`, plain text from TrustedHost) → token (`401`) →
   body size (`400`/`413`) → content type (`415`) → validation (`400`).
+  `415` applies only when the request actually carries body bytes, so `GET`/`DELETE` (and an empty
+  chunked body) need no `Content-Type`; any non-empty body must be `application/json`.
 - IDs are UUID4 strings. Timestamps are ISO-8601 UTC (`2026-12-05T08:30:00Z`).
 - List endpoints: `?limit=` (1–100, default 20) and `?offset=` (≥ 0, default 0).
 - Unknown fields in request bodies are rejected (`extra="forbid"`).
@@ -140,7 +142,13 @@ and non-empty `citations`:
 
 ---
 
-## Conversations
+## Conversations — feature M1b (finalized 2026-12-06)
+
+Conversations are created only by `POST /chat` (no `POST /conversations`). No schema migration:
+`conversations` 1 ─< `messages` with `ON DELETE CASCADE` (migration 001).
+
+**Path id:** `{id}` must be a UUID4 string, otherwise `400 VALIDATION_ERROR` (same rule as
+`conversation_id` in `POST /chat`); a well-formed but unknown id → `404 NOT_FOUND`.
 
 ### `GET /conversations?limit=20&offset=0`
 ```json
@@ -148,15 +156,32 @@ and non-empty `citations`:
                "created_at": "…", "updated_at": "…" } ],
   "total": 1 }
 ```
+- Order: `updated_at` DESC, then `id` DESC (deterministic tie-break). `updated_at` changes
+  whenever a chat turn is stored, so the last-used conversation comes first.
+- `limit` 1–100 (default 20), `offset` ≥ 0 (default 0); out of range / not an integer → `400`.
+- `total` = number of conversations; `items` and `total` come from one read transaction.
+- `title` = the first user message truncated to 60 characters (set by `POST /chat`).
 
 ### `GET /conversations/{id}/messages`
 ```json
 { "conversation_id": "1d6c…",
-  "items": [ { "id": "…", "role": "user", "mode": "rag", "content": "…", "model": null,
+  "items": [ { "id": "…", "role": "user", "mode": "chat", "content": "…", "model": null,
                "citations": [], "created_at": "…" } ] }
 ```
+- All messages of the conversation, oldest first: `created_at` ASC, then insertion order
+  (a stored turn is always user → assistant). `model` is `null` for user messages.
+- `citations` is always `[]` until RAG (M4). Content is the normalized answer actually stored.
+- Errors: `400` bad id, `404` unknown id.
 
-### `DELETE /conversations/{id}` → `204` (messages & citations cascade)
+### `DELETE /conversations/{id}` → `204` (no body)
+- Deletes the conversation and, by foreign-key cascade, all its messages (and citations, M4)
+  in one transaction. Unknown id → `404` (so a second delete returns `404`); bad id → `400`.
+
+### Concurrency rules (send vs. delete)
+- `POST /chat` with a `conversation_id` that is deleted **while the answer is generated** returns
+  `404 NOT_FOUND` and stores nothing: the conversation is never re-created and no orphan
+  messages exist. The check happens in the same write transaction that stores the turn.
+- Deleting a conversation never affects other conversations (isolation by `conversation_id`).
 
 ---
 
