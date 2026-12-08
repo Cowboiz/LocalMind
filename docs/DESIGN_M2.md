@@ -734,8 +734,21 @@ Shared rules:
   - A PDF whose only text is unmapped glyphs is `NO_TEXT` with the warning
     `PDF_UNMAPPED_GLYPHS`.
 - **Logging (R7).** Parsers log nothing themselves.
-  - The `pypdf` logger gets a filter that drops its records; its warnings could quote document
-    fragments. The parser records warning *codes* instead.
+  - **pypdf logging is silenced process-wide (F-5).** pypdf's warnings could quote document
+    fragments, so the parser records warning *codes* instead.
+    - pypdf logs through child loggers (`pypdf._reader`, `pypdf._page`, …), so a filter on the
+      parent logger would not stop them.
+    - Importing `parsers/pdf.py` therefore sets the `pypdf` logger to `propagate = False` and level
+      `CRITICAL + 1`, and attaches exactly one `NullHandler`. Every child logger inherits the
+      level.
+    - **The setting is process-wide and permanent** once the module is imported. Any other code in
+      the same process loses all pypdf log output, including a future parser, a diagnostic tool,
+      and the API process if it imports the parser.
+    - It is not toggled per call, so concurrent ingestion threads see one consistent
+      configuration, with no race.
+    - A future integration that needs pypdf diagnostics must run in a separate process. It must
+      never re-enable the logger inside the ingestion process.
+    - Tests assert that no `pypdf*` record reaches a handler and that stderr stays empty.
   - Exceptions from parser libraries are caught, mapped to a code and re-raised `from None`.
     Only the exception class name may be logged, at `DEBUG`.
 - **No OCR.** Images are ignored. No parser executes embedded content, follows external
@@ -764,8 +777,8 @@ Shared rules:
   1. `PdfReader.__init__` already reads `/Encrypt` and verifies the empty password `b""`
      (verified in pypdf 7.2.0 `_handle_encryption`). For AES revisions this can call an AES
      primitive, so construction can raise `DependencyError` when no provider exists. `DependencyError`
-     (and `NotImplementedError`, to be confirmed by tests) from construction gives
-     `ENCRYPTED_UNSUPPORTED`. Other construction errors follow the error rule below.
+     from construction gives `ENCRYPTED_UNSUPPORTED`. Other construction errors follow the error rule
+     below. A library `NotImplementedError` gives `CORRUPT_DOCUMENT` (F-2).
   2. If `reader.is_encrypted`, the **parsed** `/Encrypt` dictionary (`reader.trailer["/Encrypt"]`,
      a pypdf object, never a regex over raw bytes) is classified **before any page is touched**.
      Only the supported RC4 subset continues:
@@ -788,6 +801,42 @@ Shared rules:
      on an optional provider being installed.
   4. `FileNotDecryptedError` raised later (a subclass of `PdfReadError`) gives `ENCRYPTED`. It is
      matched before the generic `PdfReadError` rule.
+
+  **Implementation (M2.3c, hardened by F-1 and F-2).** Step 2 runs *before* pypdf's own
+  empty-password verification.
+  - `_PolicyPdfReader` overrides pypdf 7.2.0's private hook
+    `PdfReader._handle_encryption(self, password)`. It classifies the parsed `/Encrypt`
+    dictionary there and raises the private signal `_UnsupportedEncryption`.
+  - On the supported and tested initialization path (pypdf 7.2.0, with the hook honoured), no AES
+    operation is performed for a rejected document. This is verified by instrumenting `CryptAES`
+    and the `aes_*` functions in `pypdf._encryption`. This is **not** an unconditional guarantee
+    against every possible hook failure.
+
+  Because the hook is private, three fail-closed controls back it:
+  - **At import:** `_check_hook_compatibility` requires the hook, with signature
+    `(self, password)`, and a `self._handle_encryption(` call in `PdfReader.__init__`. Otherwise the
+    module raises `ImportError` and no PDF is parsed. This also fails closed where the pypdf
+    source is unavailable.
+  - **Invocation proof:** the hook sets `_localmind_encryption_checked` only after it has accepted
+    the dictionary.
+  - **After construction:** still inside the configuration scope, and before `decrypt` or any page
+    access, the public `reader.trailer["/Encrypt"]` is classified again and the flag is required.
+    Otherwise the result is `ENCRYPTED_UNSUPPORTED`.
+    - This post-check alone cannot stop decryption attempts made inside `__init__`. The
+      pre-decryption guarantee comes from the hook.
+    - The post-check makes a bypass fail closed. A simulated bypass rejects AES *and* the
+      supported RC4 subset.
+
+  Library `NotImplementedError` is no longer a policy signal: it gives `CORRUPT_DOCUMENT` at every
+  stage. pypdf's own `NotImplementedError` for non-`/Standard` handlers is pre-empted by the hook.
+  **Bounded security contract (approved at M2.3c integration):**
+  - Unsupported encryption never produces a successful extraction result.
+  - No AES operation is permitted on the supported and tested initialization path.
+  - The post-construction check does **not** guarantee that AES operations cannot occur if the
+    private hook is bypassed. It guarantees only that such a document is rejected.
+  - Any pypdf upgrade requires renewed security verification. This means re-running the
+    encryption matrix with and without an AES provider, the AES instrumentation test, the hook
+    compatibility check and the bypass regression test.
 
   `cryptography` 51.0.1 and `cffi` 2.1.1 are present in the owner's `.venv` but are **not** project
   dependencies and are not removed (D2 as amended). The policy above makes the outcome identical
@@ -816,6 +865,9 @@ Shared rules:
   class name may be logged at `DEBUG`.
   1. `pypdf.errors.DependencyError` gives `ENCRYPTED_UNSUPPORTED`. It is **not** a `PyPdfError`
      subclass (verified on 7.2.0) and is never left to propagate.
+     *Known limitation (F-4, deferred to M2.4, §16.2):* pypdf also raises it for non-crypto
+     decoders, such as JBIG2 without `jbig2dec` or Brotli without `brotli`. An unencrypted PDF can
+     therefore be mislabelled.
   2. `FileNotDecryptedError` gives `ENCRYPTED`.
   3. The following, raised during open or extraction, give `CORRUPT_DOCUMENT`: any other
      `pypdf.errors.PyPdfError`, which includes `PdfReadError`, `PdfStreamError` and
@@ -1249,15 +1301,20 @@ owner prefers, together with the version strings that enter the pipeline fingerp
 2. **pypdf guards are not a memory cap.** See §7.1. A hard RSS bound needs the D1 worker.
 3. **`disable_legacy_handling` is temporary upstream.** On every pypdf bump, check that it still
    exists and that the defaults are unchanged.
-4. **The `NotImplementedError` mapping is unconfirmed.** Mapping it to `ENCRYPTED_UNSUPPORTED`
-   for unknown security handlers must be confirmed by a synthetic fixture. Until then, any
-   construction error other than `DependencyError` gives `CORRUPT_DOCUMENT`.
+4. **`NotImplementedError` (resolved in M2.3c-HF).** pypdf 7.2.0 raises it for a non-`/Standard`
+   handler, verified with `/Adobe.PubSec`. The policy hook rejects such dictionaries first,
+   through a private signal. Any library `NotImplementedError` gives `CORRUPT_DOCUMENT`.
 5. **RC4 `/V 4` (`/CFM /V2`) PDFs are rejected** until a verified fixture exists. This is a
    deliberate availability trade-off.
 6. **The `cryptography` package in `.venv` is undeclared and of unknown origin.** The policy makes
    results independent of it.
 7. **The custom DOCX traversal (§7.2 item 4) is new parsing logic over lxml.** It is covered only
    by synthetic fixtures (§13.2).
+8. **The PDF encryption policy relies on a private pypdf hook** (§7.1, M2.3c). Its failure modes
+   are fail-closed: an import-time compatibility check, an invocation flag and a public
+   post-construction re-check. They guarantee rejection, not the absence of AES operations. The
+   pre-decryption guarantee holds only on the tested path, where the pinned pypdf 7.2.0 honours the
+   hook. A bypassed hook could still let pypdf attempt decryption inside `__init__`.
 
 ---
 
@@ -1595,3 +1652,11 @@ M2.2.** The exact dependency pins were approved in M2.3a (§9.1).
 3. The exact dependency pins are approved (D8). **Satisfied in M2.3a** (§9.1). The libxml2
    backport question (§9.1, uncertainty 1) is reassessed together with gate 2.
 4. M3 enforces "no deletion reconciliation from incomplete discovery or `RootRejected`" with tests.
+
+### 16.2 Deferred decisions for M2.4 (approved in principle, M2.3c review)
+
+| # | Decision | Ruling |
+|---|---|---|
+| F-3 | Keep `PDF_UNMAPPED_GLYPHS` when a PDF ends as `NO_TEXT` | **Approved in principle; implement in M2.4.** §13.1 item 3 is currently met only in part. `parse()` records the warning on `RawDocument`, but `NoExtractableText` and `IngestionResult` cannot carry it, so `parse_pdf` loses it. M2.4 adds `warnings: tuple[str, ...] = ()` to `NoExtractableText` and a `warnings` field to `IngestionResult`, only after reviewing downstream compatibility (M3 storage, API contract). No code change in M2.3. |
+| F-4 | Separate encryption failures from codec or dependency failures | **Approved in principle; implement in M2.4, subject to review.** Under the existing contract, a `DependencyError` raised *after* encryption classification succeeded (unencrypted, or the supported RC4 subset) gives `CORRUPT_DOCUMENT`. A `DependencyError` during construction keeps `ENCRYPTED_UNSUPPORTED`. **Technical debt:** `CORRUPT_DOCUMENT` overstates the cause for a valid PDF that uses an unavailable decoder. A dedicated code needs an approved contract change. |
+| F-5 | Process-wide pypdf logging | **Documented** in §7 (Logging). No code change. |
