@@ -743,21 +743,67 @@ Shared rules:
 
 ### 7.1 PDF (`pypdf`)
 
-- `PdfReader(BytesIO(data), strict=False)`.
-- **Encryption.** If `is_encrypted`, try `decrypt("")` once. Many PDFs are "encrypted" only with
-  permission flags and an empty user password. If that succeeds, parsing continues. If it fails,
-  the result is `ENCRYPTED`. `cryptography` is **not installed in M2** (D2, approved). Any PDF
-  whose cipher pypdf cannot handle without it (AES-128/256) raises a typed
-  `EncryptedDocument(ENCRYPTED_UNSUPPORTED)` and is recorded as `failed`, even when its user
-  password is empty. pypdf's `DependencyError` is mapped to this code and never propagates.
+- **Scoped configuration (P-2, approved; verified on pypdf 7.2.0).** All pypdf work for one
+  document, from `PdfReader(...)` construction through the last `extract_text()`, runs inside
+  `pypdf.apply_configuration(PDF_PYPDF_CONFIGURATION)`:
+  - `PDF_PYPDF_CONFIGURATION = pypdf.Configuration(jbig2dec_binary=None, disable_legacy_handling=True)`.
+    Passing `jbig2dec_binary=None` explicitly also skips the default factory, which searches for a
+    `jbig2dec` executable. With `None`, pypdf never starts the external JBIG2 decoder.
+  - `apply_configuration` sets a `ContextVar` and resets it on exit. It therefore applies to the
+    current thread or task only, and must wrap reader construction (pypdf parses the xref and runs
+    the empty-password check inside `__init__`) **and** every lazy page access. Under D1 it is
+    entered inside the worker process.
+  - `disable_legacy_handling=True` stops deprecated module constants (for example
+    `pypdf.filters.ZLIB_MAX_OUTPUT_LENGTH`) from overriding the scoped values. Upstream marks this
+    flag as temporary, so it is re-verified on every pypdf bump.
+  - No other value is overridden: the approved parser limits (§5.1, §10) stay the outer bounds and
+    pypdf's built-in defaults stay in force (§9.1 lists them).
+- `PdfReader(BytesIO(data), strict=False)` inside that scope.
+- **Encryption (P-1, approved).** Encryption is decided by an explicit policy, independent of
+  which optional AES provider (`cryptography`, `pycryptodome`) happens to be installed:
+  1. `PdfReader.__init__` already reads `/Encrypt` and verifies the empty password `b""`
+     (verified in pypdf 7.2.0 `_handle_encryption`). For AES revisions this can call an AES
+     primitive, so construction can raise `DependencyError` when no provider exists. `DependencyError`
+     (and `NotImplementedError`, to be confirmed by tests) from construction gives
+     `ENCRYPTED_UNSUPPORTED`. Other construction errors follow the error rule below.
+  2. If `reader.is_encrypted`, the **parsed** `/Encrypt` dictionary (`reader.trailer["/Encrypt"]`,
+     a pypdf object, never a regex over raw bytes) is classified **before any page is touched**.
+     Only the supported RC4 subset continues:
+
+     | `/Filter` | `/SubFilter` | `/V` | `/R` | `/Length` (bits) | Scheme |
+     |---|---|---|---|---|---|
+     | `/Standard` | absent | 1 | 2 | absent or 40 | RC4-40 |
+     | `/Standard` | absent | 2 | 3 | integer 40-128, multiple of 8 | RC4 40-128 |
+
+     Everything else gives `ENCRYPTED_UNSUPPORTED`, even when pypdf already decrypted it during
+     construction because an AES provider was present. This covers `/V 4` with any crypt filter, whether
+     `/CFM /AESV2`, `/V2` (RC4) or `/None`; `/V 5` (`/AESV3`, R5/R6); public-key handlers such as
+     `/Adobe.PubSec`; unknown or malformed values. `/V 4` is **not** treated as AES: a `/V 4`
+     document whose crypt filters all use `/CFM /V2` is RC4 but stays outside the subset until a
+     synthetic fixture verifies it.
+  3. Inside the subset, `reader.decrypt("")` returns a `pypdf.PasswordType`. `NOT_DECRYPTED` gives
+     `ENCRYPTED`, while `USER_PASSWORD` and `OWNER_PASSWORD` continue. Verified: RC4-40 and RC4-128
+     with an empty user password return `USER_PASSWORD`, and with a non-empty user password return
+     `NOT_DECRYPTED`. pypdf's RC4 fallback is pure Python, so the subset's output does not depend
+     on an optional provider being installed.
+  4. `FileNotDecryptedError` raised later (a subclass of `PdfReadError`) gives `ENCRYPTED`. It is
+     matched before the generic `PdfReadError` rule.
+
+  `cryptography` 51.0.1 and `cffi` 2.1.1 are present in the owner's `.venv` but are **not** project
+  dependencies and are not removed (D2 as amended). The policy above makes the outcome identical
+  with and without them.
 - **Pages.** `len(reader.pages) > max_pdf_pages` gives `TOO_MANY_PAGES` before any extraction.
   Each page's `extract_text()` (plain mode) produces one `page` block with the 1-based physical
   page number. Page labels are not used in M2.
 - **Limits.**
   - The running total of extracted text above `max_document_chars` gives `TOO_MUCH_TEXT`.
     Extraction stops early.
-  - pypdf's own decompression ceilings for Flate/LZW streams are kept at their defaults. Pin a
-    version that includes them (§9).
+  - pypdf's resource guards (`pypdf.Configuration`, defaults verified on 7.2.0 and listed in §9.1)
+    stay at their defaults. Examples are `zlib_maximum_output_length` and
+    `lzw_maximum_output_length` (75,000,000 bytes each) and
+    `stream_decoding_work_maximum_length` (300,000,000). Exceeding one raises `LimitReachedError`.
+    These are **per-structure guards, not a hard memory limit**: a valid 50 MiB input can still
+    allocate several hundred MiB. The hard bound remains the D1 worker boundary (§10).
   - Pathological content streams, meaning CPU-time bombs, are bounded only by the per-file timeout
     in the isolation worker (§10, *D1*).
 - **No text.** The shared rule above gives `NO_TEXT`, which becomes the `no_text` status
@@ -766,11 +812,15 @@ Shared rules:
 - **Vietnamese.** Extraction quality depends on the PDF's ToUnicode maps. If more than 5 % of the
   extracted characters are U+FFFD or in the Private Use Area, the warning `PDF_UNMAPPED_GLYPHS` is
   added. The document is not rejected, but the UI can show the warning in M3.
-- **Errors.** Any `pypdf.errors.PdfReadError`, `PdfStreamError`, `ValueError`, `KeyError`,
-  `IndexError`, `TypeError`, `AssertionError`, `RecursionError` or `zlib.error` raised during open
-  or extraction gives `CORRUPT_DOCUMENT`. The original message is discarded; only the class name
-  may be logged at `DEBUG`. The exact exception list is confirmed against the pinned version in
-  M2.3.
+- **Errors.** The checks run in this order. The original message is always discarded; only the
+  class name may be logged at `DEBUG`.
+  1. `pypdf.errors.DependencyError` gives `ENCRYPTED_UNSUPPORTED`. It is **not** a `PyPdfError`
+     subclass (verified on 7.2.0) and is never left to propagate.
+  2. `FileNotDecryptedError` gives `ENCRYPTED`.
+  3. The following, raised during open or extraction, give `CORRUPT_DOCUMENT`: any other
+     `pypdf.errors.PyPdfError`, which includes `PdfReadError`, `PdfStreamError` and
+     `LimitReachedError`; and `ValueError`, `KeyError`, `IndexError`, `TypeError`,
+     `AssertionError`, `RecursionError` or `zlib.error`.
 - **Ignored:** JavaScript, attachments, forms, annotations, outlines and XMP. Annotations could be
   added later behind a decision.
 - **Extraction limitations (accepted for M2, documented for users):**
@@ -810,7 +860,33 @@ Shared rules:
    `XMLParser(resolve_entities=False)`, so entities are not expanded (XXE). libxml2's
    entity-amplification protection and `huge_tree=False` bound XML bombs. External relationships
    such as linked images, `altChunk` and remote templates are never fetched.
-4. **Block order.** Iterate the body's children in document order:
+   **Verified on python-docx 1.2.0 with lxml 6.2.1 and libxml2 2.11.9 (M2.3a):**
+   - the parser is `etree.XMLParser(remove_blank_text=True, resolve_entities=False)`;
+   - an entity with a malformed replacement text raises `XMLSyntaxError`, which gives
+     `CORRUPT_DOCUMENT`, with no crash;
+   - nested internal entities (amplification) and a `SYSTEM` entity pointing to a local file are
+     left unsubstituted;
+   - the package reader skips relationships whose `TargetMode` is `External`.
+4. **Block order.** The parser walks the lxml elements itself (approved P-4 traversal policy).
+   python-docx's `iter_inner_content()` uses only `./w:p | ./w:tbl`, and `Paragraph.text` uses only
+   direct `w:r | w:hyperlink` children. Verified: a paragraph containing `w:ins`, a `w:ins` nested in
+   `w:hyperlink` and a `w:sdt` yields only the plain run's text, and a body-level `w:sdt` paragraph
+   is skipped.
+   - **Block level** (`w:body`, `w:tc`, `w:sdtContent`): `w:p` and `w:tbl` become blocks;
+     `w:sdt` (via `w:sdtContent`) and `w:customXml` are descended in place; other elements
+     (`w:sectPr`, bookmarks and similar) are ignored.
+   - **Inline level** (inside `w:p`): `w:r` contributes its run text (python-docx `CT_R.text`
+     semantics: `w:t`, `w:tab`, `w:br`, `w:cr`). `w:hyperlink`, `w:ins`, `w:moveTo`, `w:smartTag`,
+     `w:customXml`, `w:fldSimple` and `w:sdt`/`w:sdtContent` are descended in document order.
+     `w:del` and `w:moveFrom` are skipped entirely, and `w:delText` is never read.
+   - **Content controls:** a content control's content is included like ordinary text, without a
+     warning. A control showing placeholder text (`w:sdtPr/w:showingPlcHdr`) is skipped, because
+     that text is template prompt text rather than document content.
+   - **Bounds:** the walk is iterative. Container nesting deeper than 64 levels gives
+     `CORRUPT_DOCUMENT`.
+   - Every element and attribute is read from the already-parsed tree. Nothing is fetched.
+
+   Each block then maps as follows, in document order:
    - each paragraph becomes `paragraph`, or `heading` with its level for styles "Heading 1-9" and
      "Title";
    - each table becomes one `table` block, with cells in row-major order joined by `" | "`, rows
@@ -818,18 +894,25 @@ Shared rules:
      identity.
 5. **Not extracted in M2** (each adds a warning code when detected):
    - headers and footers (D5, decided: not extracted in M2). If any header or footer part contains
-     text, the warning `DOCX_HEADER_FOOTER_OMITTED` is recorded;
+     text, the warning `DOCX_HEADER_FOOTER_OMITTED` is recorded. **Detection is read-only (P-3):**
+     iterate `document.part.package.iter_parts()` and select parts whose `content_type` is
+     `CT.WML_HEADER` or `CT.WML_FOOTER`, then test `.//w:t` text. The parser must **never** access
+     `Section.header`, `.footer`, `.first_page_header`, `.even_page_header` or their footer
+     equivalents. Verified: accessing `first_page_header` added a part (14 → 15 parts), while the
+     package scan left the part list unchanged;
    - footnotes and endnotes;
    - comments;
    - text boxes (`w:txbxContent`, `DOCX_TEXTBOX_IGNORED`);
    - tracked deletions.
 
-   **Tracked insertions** are *expected* to be included, matching the text as it appears with
-   changes accepted. This is **not assumed**: an M2.3 fixture with `w:ins` and `w:del` runs
-   verifies what the pinned python-docx actually returns.
-   - If insertions are missing, the parser must add the runs inside `w:ins` in document order,
-     without fetching anything.
-   - Whenever tracked changes are present, the warning `DOCX_TRACKED_CHANGES` is recorded.
+   **Tracked insertions are included**, matching the text with changes accepted (P-4).
+   - **Verified in M2.3a:** python-docx 1.2.0 *omits* runs inside `w:ins`. The traversal in item 4
+     therefore adds them (and `w:moveTo`) in document order, and excludes `w:del` and `w:moveFrom`.
+   - Whenever `w:ins`, `w:del`, `w:moveFrom` or `w:moveTo` is present in the body, the warning
+     `DOCX_TRACKED_CHANGES` is recorded.
+   - Not handled in M2: paragraph-mark revisions (`w:pPr/w:rPr/w:ins|w:del`, which merge or split
+     paragraphs), formatting revisions (`w:rPrChange`) and table-row revisions (`w:trPr/w:ins|w:del`).
+     Their runs are still read by the rules above, so a deleted table row's text may remain.
 6. DOCX has no pages, so `page = None`. Citations use `heading_path` plus a chunk excerpt.
    Total text without any non-whitespace character gives `NO_TEXT`.
 7. **Extraction limitations (accepted for M2):**
@@ -837,7 +920,7 @@ Shared rules:
      numbered clauses lose their numbers;
    - field results such as TOC, cross-references and dates are taken as the last cached text;
    - equations (OMML), charts, SmartArt, embedded objects and images give no text;
-   - content controls and smart tags may be partially skipped, depending on python-docx support;
+   - content controls and smart tags follow the item 4 traversal, and placeholder text is skipped;
    - text-box content, headers, footers, notes and comments are excluded (see item 5);
    - page numbers do not exist in the format.
 
@@ -974,14 +1057,30 @@ fingerprint_input = {
     "chunk_size": limits.chunk_size,
     "chunk_overlap": limits.chunk_overlap,
     "unicode": unicodedata.unidata_version,    # NFC/casing tables follow the Python build
-    "libs": {"pypdf": "<installed version>"},  # DOCX: python-docx + lxml; TXT: {}
-    "options": {},                             # e.g. {"docx_headers": false} if D5 adds a switch
+    "libs": {"pypdf": "7.2.0"},                # see the exact inputs below
+    "options": {...},                          # see the exact inputs below
 }
 canonical = json.dumps(fingerprint_input, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 pipeline_fingerprint = "pf1_" + sha256(canonical.encode("ascii")).hexdigest()[:24]
 pipeline_version = f"{parser}+{normalizer}+{chunker}:{chunk_size}/{chunk_overlap}"  # display only
 ```
 
+- **Exact library and policy inputs (M2.3a, approved).** Versions are read at runtime, never
+  hard-coded: distributions through `importlib.metadata.version()`, and libxml2 through
+  `".".join(map(str, lxml.etree.LIBXML_VERSION))`.
+
+  | Type | `libs` | `options` |
+  |---|---|---|
+  | PDF | `{"pypdf": <version>}` | `{"extraction_mode": "plain", "encryption_policy": "rc4-standard-v1v2", "pypdf_config": {"disable_legacy_handling": true, "jbig2dec_binary": null}}` |
+  | DOCX | `{"python-docx": <version>, "lxml": <version>, "libxml2": <runtime version>}` | `{"docx_headers": false, "tracked_changes": "accept", "content_controls": "include-no-placeholder"}` |
+  | TXT | `{}` | `{}` |
+
+  - The PDF `pypdf_config` lists **only the overridden values**. Changing the override set, or
+    a pypdf default, changes the fingerprint (pypdf defaults enter through the pypdf version).
+  - Narrowing the encryption policy can turn a parsed document into a failure, so the policy id
+    is an input.
+  - The installed AES provider and the `cryptography` version are **excluded**: AES is always
+    rejected, and RC4 output is provider-independent (§7.1).
 - The fingerprint **excludes** limits that only *reject* files and never change accepted output:
   `max_file_bytes`, page, char, zip and discovery limits. Raising a limit lets a previously
   failed file index, and that file is retried anyway because its status is `failed`.
@@ -1028,14 +1127,14 @@ chunk_id = "c_" + hashlib.sha256(payload).hexdigest()[:32]   # 128 bits, lowerca
 
 ---
 
-## 9. Dependency decisions (nothing installed in M2.1)
+## 9. Dependency decisions (exact pins approved in M2.3a, §9.1)
 
 | Package | Proposed constraint | License | Why | Status |
 |---|---|---|---|---|
-| `pypdf` | **No upper bound decided.** The earlier `<7` cap is withdrawn: pypdf 7.x exists and includes security-related improvements. M2.3 selects an exact pin, 6.x or 7.x, after verification (below). | BSD-3 | Pure Python, no C extensions or system libraries; per-page text; already the documented choice (ARCHITECTURE §9) | **Approved in principle (D8)**; exact pin in M2.3 |
-| `python-docx` | `1.2.0` is an acceptable candidate; exact pin in M2.3 | MIT | Standard DOCX reader; safe lxml parser settings; can also *create* DOCX for synthetic test fixtures | **Approved in principle (D8)** |
-| `lxml` (transitive) | as resolved by python-docx; Windows CPython 3.13 wheels are available (owner-confirmed) | BSD | XML parsing for python-docx | Comes with python-docx; pinned in the same step |
-| `cryptography` | — | — | Only needed for AES-encrypted PDFs | **Not installed in M2 (D2)**; such PDFs give the typed `ENCRYPTED_UNSUPPORTED` failure |
+| `pypdf` | `==7.2.0` | BSD-3-Clause | Pure Python, no C extensions or system libraries; per-page text; already the documented choice (ARCHITECTURE §9) | **Approved (D8, M2.3a)** |
+| `python-docx` | `==1.2.0` | MIT | Standard DOCX reader; safe lxml parser settings; can also *create* DOCX for synthetic test fixtures | **Approved (D8, M2.3a)** |
+| `lxml` (transitive, pinned directly) | `==6.2.1` | BSD-3-Clause | XML parsing for python-docx; 6.2.1 is the minimum carrying the complete GHSA-59qx-3jjv-x996 fix for `resolve_entities=False` parsers | **Approved (D8, M2.3a)** |
+| `cryptography` | not a project dependency | — | Only needed for AES-encrypted PDFs | **Not a project dependency (D2).** It is present in the owner's `.venv` (51.0.1, with `cffi` 2.1.1) and is kept, not removed. AES and other unsupported schemes are rejected deterministically (§7.1) |
 | `charset-normalizer` / `chardet` | — | — | Heuristic, non-deterministic across versions | Rejected: TXT uses a fixed decoding chain |
 | PyMuPDF (`fitz`) | — | AGPL-3 | Better layout and speed | Rejected: license, C code, larger attack surface |
 | `pdfminer.six` / `pdfplumber` | — | MIT | Better layout analysis | Deferred: slower; a possible fallback if Vietnamese PDF quality is poor in M3 evaluation |
@@ -1059,6 +1158,106 @@ For each of pypdf (6.x vs 7.x), python-docx and lxml, M2.3 must record in the re
 
 The pins go into `pyproject.toml` as `==` for the application lock, or as a narrow range if the
 owner prefers, together with the version strings that enter the pipeline fingerprint (§8.4).
+
+### 9.1 Verified pins and API record (M2.3a, 2026-12-08)
+
+**Selection.**
+- pypdf 7.2.0 was released on 2026-11-26. It carries every 7.x security fix: limits on XFA
+  decoding work, image sizes, cross-reference stream work, page-label size, indexed colour-space
+  lookup tables and the embedded-files API, plus strictly increasing object-stream offsets. 7.3.0
+  (2026-12-06) has no security entries and was too new at review time.
+- python-docx 1.2.0 was released on 2025-06-16.
+- lxml 6.2.1 was released on 2026-11-29.
+- OSV lists **no advisory affecting any of the three versions**. pypdf's 119 historical advisories
+  are fixed by 6.21.4 or earlier. python-docx `CVE-2016-5851` (XXE) is fixed in 0.8.6. The latest
+  lxml advisories are `CVE-2026-41066` (fixed in 6.1.0) and `GHSA-59qx-3jjv-x996` (fixed in 6.2.0
+  and completed in 6.2.1).
+
+**Package facts.**
+- **Python and wheels:** pypdf requires `>=3.10` and python-docx `>=3.9`; both ship as
+  `py3-none-any` wheels. lxml requires `>=3.8` and ships `cp312-win_amd64` and `cp313-win_amd64`
+  wheels. All three cover Python 3.12 and 3.13.
+- **Dependency tree:**
+  - `pypdf` has no required dependency on Python 3.11 or later, and no extras are installed.
+  - `python-docx` requires `lxml>=3.1.0` (pinned to 6.2.1) and `typing_extensions>=4.9.0`
+    (4.16.0 is installed).
+  - No other transitive dependency is added.
+- **Wheel SHA-256** (from PyPI JSON):
+  - pypdf 7.2.0: `5edb9b033dd55cecead9303370e6854c1a3b979669bde1c46024cde0228405b1`;
+  - python-docx 1.2.0: `3fd478f3250fbbbfd3b94fe1e985955737c145627498896a8a6bf81f4baf66c7`;
+  - lxml 6.2.1 `cp313-win_amd64`: `312dcab1b25318de631490c7ba849bf4fcaa93715a3f79ac1ef05c4f2835a368`;
+  - lxml 6.2.1 `cp312-win_amd64`: `104de12ae0c6fae326225dd5f4b04e73226378acab0e4656b151515a7ab8fff7`.
+- **Installed (owner, verified with `importlib.metadata`):**
+  - pypdf 7.2.0, python-docx 1.2.0 and lxml 6.2.1;
+  - libxml2 2.11.9 (both compiled and runtime) and libxslt 1.1.45;
+  - `pip check` is clean;
+  - no `pycryptodome` is installed. pypdf's active crypt provider is `cryptography` 51.0.1.
+
+**pypdf 7.2.0 API (verified by import and introspection).**
+- `Configuration`, `apply_configuration(configuration=None, **overwrites)` (a context manager) and
+  `get_configuration()` are exported from `pypdf`.
+- A scoped override is visible inside the `with` block and reset after it.
+- Fields and defaults relevant to M2:
+
+  | Field | Default |
+  |---|---|
+  | `zlib_maximum_output_length` | 75,000,000 |
+  | `lzw_maximum_output_length` | 75,000,000 |
+  | `run_length_maximum_output_length` | 75,000,000 |
+  | `brotli_maximum_output_length` | 75,000,000 |
+  | `jbig2_maximum_output_length` | 75,000,000 |
+  | `maximum_declared_stream_length` | 75,000,000 |
+  | `array_based_stream_maximum_output_length` | 75,000,000 |
+  | `image_maximum_buffer_size` | 75,000,000 |
+  | `zlib_maximum_recovery_input_length` | 5,000,000 |
+  | `flate_maximum_columns` | 250,000 |
+  | `flate_maximum_row_length` | 4,000,000 |
+  | `stream_filters_maximum_length` | 16 |
+  | `stream_decoding_work_maximum_length` | 300,000,000 |
+  | `stream_parsing_work_maximum_count` | 2,000,000 |
+  | `array_maximum_element_count` | 100,000 |
+  | `dictionary_maximum_element_count` | 100,000 |
+  | `page_tree_maximum_depth` | 100 |
+  | `page_tree_maximum_entries` | 100,000 |
+  | `page_tree_maximum_page_entries` | 2,000,000 |
+  | `xform_maximum_invocations_per_extraction` | 5,000 |
+  | `disable_legacy_handling` | `False` |
+  | `jbig2dec_binary` | a factory: a filesystem search, `None` on this machine |
+
+- `xmp_maximum_nesting_depth`, present in 7.3.0, does **not** exist in 7.2.0. XMP is ignored by M2.
+- The deprecated module constants (`ZLIB_MAX_OUTPUT_LENGTH` and similar) must not be used.
+- Exceptions:
+  - `LimitReachedError` is a `PyPdfError`;
+  - `FileNotDecryptedError` is a `PdfReadError`;
+  - `DependencyError` is a plain `Exception`;
+  - `PasswordType` is exported from `pypdf`.
+- Encryption dictionaries produced by pypdf's writer:
+
+  | Algorithm | `/V` | `/R` | Crypt filter |
+  |---|---|---|---|
+  | RC4-40 | 1 | 2 | — |
+  | RC4-128 | 2 | 3 | — |
+  | AES-128 | 4 | 4 | `/CFM /AESV2` |
+  | AES-256-R5 | 5 | 5 | `/CFM /AESV3` |
+  | AES-256 | 5 | 6 | `/CFM /AESV3` |
+
+**Remaining security uncertainties (recorded, not blocking M2.3).**
+1. **libxml2 backports on Windows: NOT VERIFIED.** The Windows lxml wheel bundles libxml2
+   **2.11.9** (from `libxml2-win-binaries` 2026.11.23), not the 2.14.x line named in lxml's
+   changelog. Whether every upstream libxml2 security fix after 2.11.9 is backported is not
+   verified. lxml 6.2.1 states that its GHSA-59qx-3jjv-x996 mitigation covers libxml2 < 2.13.
+2. **pypdf guards are not a memory cap.** See §7.1. A hard RSS bound needs the D1 worker.
+3. **`disable_legacy_handling` is temporary upstream.** On every pypdf bump, check that it still
+   exists and that the defaults are unchanged.
+4. **The `NotImplementedError` mapping is unconfirmed.** Mapping it to `ENCRYPTED_UNSUPPORTED`
+   for unknown security handlers must be confirmed by a synthetic fixture. Until then, any
+   construction error other than `DependencyError` gives `CORRUPT_DOCUMENT`.
+5. **RC4 `/V 4` (`/CFM /V2`) PDFs are rejected** until a verified fixture exists. This is a
+   deliberate availability trade-off.
+6. **The `cryptography` package in `.venv` is undeclared and of unknown origin.** The policy makes
+   results independent of it.
+7. **The custom DOCX traversal (§7.2 item 4) is new parsing logic over lxml.** It is covered only
+   by synthetic fixtures (§13.2).
 
 ---
 
@@ -1238,8 +1437,21 @@ owner prefers, together with the version strings that enter the pipeline fingerp
 | `D:\Docs` approved, `D:\Docs2\x` requested via an absolute path | refused (component containment) |
 | Zip with 10 MiB of zeros under a 1 MiB test limit; too many entries; encrypted member; missing `word/document.xml` | `ZIP_LIMIT` / `CORRUPT_DOCUMENT` |
 | OLE-magic `.docx` | `LEGACY_OR_ENCRYPTED_OFFICE` |
-| RC4-encrypted PDF with a non-empty user password (built with pypdf, no `cryptography`) | `ENCRYPTED` |
-| AES-encrypted PDF (fixture bytes built without `cryptography`, or a mocked `DependencyError`) | `ENCRYPTED_UNSUPPORTED`, no unhandled exception |
+| RC4-40 and RC4-128 PDF with a non-empty user password (built with pypdf) | `ENCRYPTED` |
+| RC4-40 and RC4-128 PDF with an empty user password | parsed; identical blocks with and without an AES provider |
+| AES-128 (`/V 4`, `/AESV2`), AES-256-R5 and AES-256 (`/V 5`, `/AESV3`) PDFs with an **empty** user password; a hand-built `/V 4` dictionary with `/CFM /V2`; a non-`/Standard` filter; malformed `/V`, `/R` or `/Length` | `ENCRYPTED_UNSUPPORTED`, no unhandled exception, no page text produced |
+| The encryption rows above, run **twice**: in-process with `cryptography` present, and in a child test process whose import hook blocks `cryptography` and `Crypto` before pypdf is imported (pypdf uses its fallback provider) | identical status and error codes in both runs; `DependencyError` never escapes |
+| Hand-built encrypted PDFs, where no AES provider is needed to *build* the fixture | same results as the writer-built fixtures |
+| Parsing with `subprocess.Popen` and `os.startfile` patched to fail the test; `get_configuration()` observed inside parsing | no process started; `jbig2dec_binary is None` |
+| A PDF whose compressed cross-reference stream exceeds a **test-lowered** `zlib_maximum_output_length`, passed through the same scope | fails during `PdfReader` construction with `CORRUPT_DOCUMENT`, which proves the scope covers `__init__`; outside the scope the configuration is the default again |
+| A deprecated pypdf module constant mutated during the test | does not change the scoped limits (`disable_legacy_handling`) |
+| DOCX with runs in `w:ins`, `w:ins` inside `w:hyperlink`, `w:moveTo`, `w:del`/`w:delText` and `w:moveFrom` | insertions and moves-to present in order; deletions and moves-from absent; `DOCX_TRACKED_CHANGES` |
+| DOCX with a body-level `w:sdt`, an inline `w:sdt`, nested `w:sdt` inside a table cell, and a `w:showingPlcHdr` control | content-control text present in order; placeholder text absent; no extra warning |
+| DOCX with container nesting deeper than 64 levels | `CORRUPT_DOCUMENT` |
+| DOCX with header and footer text, default and first-page | text absent; `DOCX_HEADER_FOOTER_OMITTED`; the package part list is identical before and after parsing |
+| DOCX parts with a malformed internal entity, nested internal entities, or a `SYSTEM` file entity | `CORRUPT_DOCUMENT` or entities left unexpanded; never a crash, never the file's contents |
+| DOCX with an external image relationship or `altChunk`, run with sockets blocked | no network attempt |
+| `pipeline_fingerprint` with mocked `pypdf`, `python-docx`, `lxml` or libxml2 versions, or a changed encryption-policy id or `pypdf_config` override | a different fingerprint for each change |
 | Same bytes with a changed chunk size, a changed version constant or a mocked library version | different `pipeline_fingerprint` and chunk ids; same settings give identical ids |
 | Owner-password-only PDF | parsed |
 | PDF with more pages than a test limit of 3 | `TOO_MANY_PAGES` |
@@ -1297,9 +1509,8 @@ between parts. There are no commits without owner approval.
   - `src/localmind/ingestion/parsers/{__init__,pdf,docx,txt}.py`;
   - `tests/unit/ingestion/{builders,test_normalize,test_parser_pdf,test_parser_docx,test_parser_txt}.py`;
   - the dependency lines in `pyproject.toml` (exact pins approved by the owner).
-- **Depends on:** M2.2 merged into the working branch; the **D8 pin-selection report** (§9) approved
-  by the owner for exact pypdf, python-docx and lxml versions; the owner installs them or
-  explicitly authorizes installation. D5 is decided (headers and footers not extracted, warning
+- **Depends on:** M2.2 merged into the working branch; the D8 pins approved and installed by the
+  owner (**done in M2.3a**: pypdf 7.2.0, python-docx 1.2.0, lxml 6.2.1, §9.1). D5 is decided (headers and footers not extracted, warning
   recorded). Parser tests run **in-process on synthetic fixtures only** (D1).
 - **Done when:** the §13.1 items 3–5 and the parser rows of §13.2 pass; parser coverage is at
   least 85 %; the gates are green.
@@ -1363,23 +1574,24 @@ fail-closed design, typed error taxonomy, Python `mypy --strict`, security regre
 ## 16. Decisions
 
 All design decisions are settled (amendment 2, 2026-12-08). **No open design decision blocks
-M2.2.** The exact dependency pins for M2.3 still need owner approval (§9).
+M2.2.** The exact dependency pins were approved in M2.3a (§9.1).
 
 | # | Decision | Owner ruling |
 |---|---|---|
 | D1 | Parser subprocess isolation | **Approved with conditions.** No subprocess code in M2.2. Synthetic parser tests may run in-process in M2.3. Parser execution must be bounded before any real document is processed, and the boundary is integrated no later than the M2 → M3 production-ingestion transition. A timeout is neither a memory limit nor a security sandbox (§10). |
-| D2 | `cryptography` for AES PDFs | **Not installed in M2.** Unsupported encrypted PDFs produce typed failures (`ENCRYPTED`, `ENCRYPTED_UNSUPPORTED`). |
+| D2 | `cryptography` for AES PDFs | **Not a project dependency** (amended in M2.3a, P-1). The copy already present in the owner's `.venv` is kept and is not removed. AES and every other scheme outside the explicit RC4 subset are rejected deterministically with `ENCRYPTED_UNSUPPORTED`, whether or not an AES provider is installed. A password-protected supported PDF gives `ENCRYPTED` (§7.1). |
 | D3 | Files with multiple hard links | **Approved:** rejected (`HARD_LINK`). |
 | D4 | `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` instead of `os.open` | **Deferred** for the synthetic-fixture MVP. Keep `os.open` plus handle-based validation (§6.3). Neither guaranteed containment nor a complete filesystem sandbox is claimed (§6.4). The residual open-time and reparse risks (§6.4, T2/T3) **must be reassessed before real document ingestion**. |
 | D5 | DOCX headers and footers | **Not extracted in M2.** When omitted header or footer text is detected, the warning `DOCX_HEADER_FOOTER_OMITTED` is kept in `ParsedDocument.warnings` (§7.2). |
 | D6 | Root restrictions | **Approved.** Reject overlapping roots, drive roots, roots that are, contain or lie inside the repository, the data directory or the venv, and remote or network-backed roots. Unsupported volume and filesystem types are rejected, never silently followed (§6.1). |
 | D7 | Chunk ids | **Approved:** deterministic content-hash ids plus pipeline versioning (§8.4). |
-| D8 | Dependencies and Python | **Approved in principle.** Keep Python 3.13.3 and preserve `>=3.12` compatibility. pypdf and python-docx are approved in principle, with python-docx 1.2.0 an acceptable candidate and lxml cp313 Windows wheels available. The pypdf `<7` cap is withdrawn. Exact versions are selected and approved in M2.3 (§9). Nothing is installed now. |
+| D8 | Dependencies and Python | **Approved in principle.** Keep Python 3.13.3 and preserve `>=3.12` compatibility. pypdf and python-docx are approved in principle, with python-docx 1.2.0 an acceptable candidate and lxml cp313 Windows wheels available. The pypdf `<7` cap is withdrawn. **Exact pins approved in M2.3a:** `pypdf==7.2.0`, `python-docx==1.2.0`, `lxml==6.2.1`, installed by the owner from hash-verified PyPI wheels (§9.1). |
 | D9 | Chunking defaults | **Approved:** 1,000 characters, 150 overlap, and chunks never cross PDF pages. |
 | D10 | Excluded entries | **Approved.** Hidden or system files, dot-names and temporary files are rejected in discovery **and** in direct validated reads, and the same filtering applies to directory components (§5.3, §6.2, §6.3). |
 
 ### 16.1 Gates before real document ingestion (carried forward)
 1. The D1 bounded parser subprocess boundary is integrated.
 2. The D4 residual open-time and reparse risks are reassessed.
-3. The exact dependency pins are approved (D8).
+3. The exact dependency pins are approved (D8). **Satisfied in M2.3a** (§9.1). The libxml2
+   backport question (§9.1, uncertainty 1) is reassessed together with gate 2.
 4. M3 enforces "no deletion reconciliation from incomplete discovery or `RootRejected`" with tests.
