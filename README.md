@@ -75,7 +75,10 @@ cd frontend; npm test  # frontend tests (node --test)
 - The frontend server answers only to `Host: 127.0.0.1:<port>` / `localhost:<port>` (DNS-rebinding
   protection), rejects state-changing API calls from any other page origin (`403`), and proxies
   only to a loopback `LOCALMIND_API_URL`. Open the UI as `http://127.0.0.1:4173` or
-  `http://localhost:4173`.
+  `http://localhost:4173`. It serves only the UI's own files (an explicit allowlist) and abandons
+  API calls that hang (`504`).
+- FastAPI's `/docs`, `/redoc` and `/openapi.json` are off; for development set
+  `LOCALMIND_ENABLE_API_DOCS=true` (Swagger UI then loads scripts from a public CDN).
 
 ### API token setup
 

@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     # Empty by default: the browser UI goes through frontend/server.mjs, which validates the
     # origin itself and does not forward it.
     trusted_origins: list[str] = Field(default_factory=list)
+    # Swagger UI / ReDoc / OpenAPI schema. Off by default (audit F8): those routes are outside
+    # /api/v1 (no token check) and Swagger UI/ReDoc load scripts from a public CDN.
+    enable_api_docs: bool = False
 
     @field_validator("api_token")
     @classmethod

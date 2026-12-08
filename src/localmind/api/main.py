@@ -63,8 +63,17 @@ def create_app(settings: Settings | None = None, llm_client: LLMClient | None = 
             )
         yield
 
+    # API docs only on explicit opt-in (LOCALMIND_ENABLE_API_DOCS=true): unauthenticated routes,
+    # and Swagger UI / ReDoc pull JavaScript from a CDN. The LocalMind UI never uses them.
+    docs = settings.enable_api_docs
     app = FastAPI(
-        title="LocalMind API", version=__version__, lifespan=lifespan, telemetry=TELEMETRY_DISABLED
+        title="LocalMind API",
+        version=__version__,
+        lifespan=lifespan,
+        telemetry=TELEMETRY_DISABLED,
+        docs_url="/docs" if docs else None,
+        redoc_url="/redoc" if docs else None,
+        openapi_url="/openapi.json" if docs else None,
     )
     app.state.settings = settings
     app.state.llm_client = llm_client

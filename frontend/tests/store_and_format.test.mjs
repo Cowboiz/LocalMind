@@ -5,7 +5,7 @@ import { LocalMindApiClient } from "../src/api.js";
 import { MockBackend } from "../src/mockBackend.js";
 import { ChatStore } from "../src/store.js";
 import { escapeHtml, renderMessageHtml } from "../src/format.js";
-import { createFrontendHandler, resolveSafeStaticPath, validateUpstreamUrl } from "../server.mjs";
+import { createFrontendHandler, resolvePublicAsset, validateUpstreamUrl } from "../server.mjs";
 
 const handleFrontendRequest = createFrontendHandler(validateUpstreamUrl("http://127.0.0.1:8000"));
 /** A minimal request as Node's http server delivers it (valid Host, local port 4173). */
@@ -118,11 +118,11 @@ test("renderMessageHtml escapes untrusted HTML/XSS in prose and code blocks and 
 
 test("Frontend static handler serves index.html and blocks path traversal", async () => {
   // Direct path guard assertions
-  assert.equal(resolveSafeStaticPath("/").status, 200);
-  assert.equal(resolveSafeStaticPath("/src/app.js").status, 200);
-  assert.equal(resolveSafeStaticPath("/..%2fpyproject.toml").status, 403);
-  assert.equal(resolveSafeStaticPath("/..%5cpyproject.toml").status, 403);
-  assert.equal(resolveSafeStaticPath("/%E0%A4%A").status, 400);
+  assert.equal(resolvePublicAsset("/").status, 200);
+  assert.equal(resolvePublicAsset("/src/app.js").status, 200);
+  assert.equal(resolvePublicAsset("/..%2fpyproject.toml").status, 404); // not an approved asset
+  assert.equal(resolvePublicAsset("/..%5cpyproject.toml").status, 400); // backslash never valid
+  assert.equal(resolvePublicAsset("/%E0%A4%A").status, 400);
 
   // Full HTTP handler assertion without opening sockets
   let statusCode = 0;
@@ -144,5 +144,5 @@ test("Frontend static handler serves index.html and blocks path traversal", asyn
   assert.match(body.toString("utf8"), /LocalMind/);
 
   await handleFrontendRequest(localRequest("/..%2f.env"), mockRes);
-  assert.equal(statusCode, 403);
+  assert.equal(statusCode, 404);
 });

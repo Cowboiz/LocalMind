@@ -27,6 +27,9 @@ cd frontend
 npm test   # runs every tests/*.test.mjs with node --test (store logic; browser tabs are simulated)
 ```
 
+`server.mjs` serves only the files listed in `PUBLIC_ASSETS` (what `index.html` loads). When you add
+a module or stylesheet, add it there; `tests/server_hardening.test.mjs` fails until the list matches.
+
 Real-browser E2E (opt-in, not part of `npm test`): drives an installed Edge/Chrome headless over
 the DevTools protocol, with its own API on port 8765 (temporary database with synthetic data),
 its own frontend on 4180 and a temporary browser profile. Your running app and data are untouched.

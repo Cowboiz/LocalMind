@@ -17,7 +17,11 @@ Base URL: `http://127.0.0.1:8000/api/v1` · Format: JSON (UTF-8) · Bound to loo
   `http://127.0.0.1:<port>` and `http://localhost:<port>`. No CORS headers are ever sent.
 - Frontend proxy (`frontend/server.mjs`): exactly one `Host: 127.0.0.1:<port>` or `localhost:<port>`
   (else `400 INVALID_HOST`, nothing forwarded); it forwards only `Accept`, `Content-Type`,
-  `Content-Length` and `X-LocalMind-Token`.
+  `Content-Length` and `X-LocalMind-Token`. If the API sends nothing for 135 s the proxy abandons the
+  call: `504 UPSTREAM_TIMEOUT` before response headers, otherwise the connection is cut. An unreachable
+  or resetting API gives `502 BACKEND_UNREACHABLE` (or a cut connection after headers). Abandoning a
+  call closes the HTTP connection only; it does not guarantee that a running generation stops.
+- `/docs`, `/redoc` and `/openapi.json` are disabled (`404`) unless `LOCALMIND_ENABLE_API_DOCS=true`.
 - Request bodies are limited to `LOCALMIND_MAX_REQUEST_BYTES` (default 262144 = 256 KiB). The limit is
   checked before parsing: a larger `Content-Length`, or a chunked body that grows past the limit,
   returns `413 PAYLOAD_TOO_LARGE` with `details.max_bytes`. An invalid `Content-Length` returns `400`.
@@ -42,6 +46,8 @@ Base URL: `http://127.0.0.1:8000/api/v1` · Format: JSON (UTF-8) · Bound to loo
 | 400 | `INVALID_HOST` | Frontend proxy: missing, duplicated or foreign `Host` header |
 | 401 | `UNAUTHORIZED` | Token missing/wrong |
 | 403 | `FORBIDDEN_ORIGIN` | State-changing request from an untrusted `Origin` or a cross-/same-site `Sec-Fetch-Site` |
+| 502 | `BACKEND_UNREACHABLE` | Frontend proxy: API not reachable or connection reset before headers |
+| 504 | `UPSTREAM_TIMEOUT` | Frontend proxy: API silent for 135 s before sending headers |
 | 403 | `PATH_NOT_ALLOWED` | Path outside approved dirs, bad extension, symlink escape |
 | 404 | `NOT_FOUND` | Resource id unknown |
 | 409 | `JOB_ALREADY_RUNNING` | Index job already running for that directory |

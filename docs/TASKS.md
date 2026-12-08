@@ -168,8 +168,25 @@ before closing M1b (steps in the M1b report).
 - [x] F7 `LOCALMIND_API_URL` restricted to `http://` loopback with explicit port (fail closed)
 - [x] Tests: `tests/integration/test_access_control.py` (32), `frontend/tests/server_security.test.mjs`
       (9, real HTTP + fake upstream); browser E2E 13/13 (send check skipped, no inference)
-- [ ] Remaining audit items (not in this gate): F4 proxy timeout/abort cleanup, F5 static allowlist,
-      F6 NTFS stream names, F8 `/docs` exposure, H1/H2; commit-author email before publishing
+- [x] Remaining audit items moved to Security Gate B (below)
+
+## Security Gate B — Proxy & static hardening · 2026-12-07 (uncommitted, awaiting review)
+
+- [x] F4 proxy lifecycle: idle timeout destroys the upstream request (`504 UPSTREAM_TIMEOUT` before
+      headers, connection cut after), client disconnect closes the upstream connection, one outcome
+      per request (closing the connection does not guarantee the model stops generating)
+- [x] H1 confirmed (before the fix): no crash, but an upstream reset after headers left the client
+      **hanging**; now the partial response is cut and the proxy stays healthy
+- [x] F5 static allowlist = exactly what `index.html` loads (test derives it from the real files);
+      everything else 404, static `POST` → 405
+- [x] F6 / H2 filesystem boundary: `:` (NTFS streams), `\`, NUL, bad encodings → 400; realpath must
+      equal web root + asset (junctions/symlinks anywhere refused), regular file, `nlink == 1`, ≤ 2 MiB.
+      H2 confirmed as a real gap before the fix (lexical check only); TOCTOU window documented
+- [x] F8 `/docs`, `/redoc`, `/openapi.json` off by default; opt-in `LOCALMIND_ENABLE_API_DOCS=true`
+- [x] Tests: `frontend/tests/server_hardening.test.mjs` (16; 1 skipped on Windows without the
+      symlink privilege — junction and hard-link cases cover the escape), `tests/integration/
+      test_api_docs_exposure.py` (7); browser E2E 13/13 (no inference)
+- [ ] Not in scope: commit-author email before publishing the repository
 
 ## M2 — Ingestion Core: PathGuard, Parsers, Chunker (≈ 1.5 days)
 
