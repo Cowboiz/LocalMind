@@ -1,0 +1,1 @@
+"""Synthetic ingestion regression tests."""

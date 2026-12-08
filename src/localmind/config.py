@@ -2,11 +2,15 @@
 
 import ipaddress
 import re
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+import localmind
+from localmind.ingestion.models import ProtectedLocations
 
 DIRECTORY_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
@@ -55,6 +59,17 @@ class Settings(BaseSettings):
     # Swagger UI / ReDoc / OpenAPI schema. Off by default (audit F8): those routes are outside
     # /api/v1 (no token check) and Swagger UI/ReDoc load scripts from a public CDN.
     enable_api_docs: bool = False
+    chunk_size: int = Field(default=1000, ge=200, le=4000)
+    chunk_overlap: int = Field(default=150, ge=0)
+    max_file_mb: int = Field(default=50, ge=1, le=200)
+    max_pdf_pages: int = Field(default=2000, gt=0)
+    max_discovery_files: int = Field(default=20000, gt=0)
+
+    @model_validator(mode="after")
+    def validate_chunk_overlap(self) -> "Settings":
+        if self.chunk_overlap > self.chunk_size // 4:
+            raise ValueError("LOCALMIND_CHUNK_OVERLAP must be at most chunk_size // 4.")
+        return self
 
     @field_validator("api_token")
     @classmethod
@@ -144,3 +159,17 @@ class Settings(BaseSettings):
     def missing_approved_dirs(self) -> dict[str, Path]:
         """Approved directories that do not currently exist (e.g. unplugged drive)."""
         return {dir_id: p for dir_id, p in self.approved_dirs.items() if not p.is_dir()}
+
+
+def build_protected_locations(settings: Settings) -> ProtectedLocations:
+    """Collect trusted startup locations for PathGuard."""
+    repository_root = None
+    if localmind.__file__ is not None:
+        parents = Path(localmind.__file__).resolve().parents
+        if len(parents) >= 3 and (parents[2] / "pyproject.toml").is_file():
+            repository_root = parents[2]
+    return ProtectedLocations(
+        data_dir=settings.data_dir.absolute(),
+        repository_root=repository_root,
+        python_prefix=Path(sys.prefix),
+    )

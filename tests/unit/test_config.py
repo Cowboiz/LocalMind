@@ -130,3 +130,66 @@ def test_remote_ollama_from_environment_fails(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://203.0.113.5:11434")
     with pytest.raises(ValidationError, match="LOCALMIND_ALLOW_REMOTE_OLLAMA"):
         Settings(_env_file=None)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    ("name", "default", "configured"),
+    [
+        ("chunk_size", 1000, 4000),
+        ("chunk_overlap", 150, 0),
+        ("max_file_mb", 50, 200),
+        ("max_pdf_pages", 2000, 1),
+        ("max_discovery_files", 20000, 1),
+    ],
+)
+def test_ingestion_defaults_and_environment(
+    name: str, default: int, configured: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert getattr(make_settings(), name) == default
+    monkeypatch.setenv(f"LOCALMIND_{name.upper()}", str(configured))
+    assert getattr(make_settings(), name) == configured
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("chunk_size", 199),
+        ("chunk_size", 4001),
+        ("chunk_overlap", -1),
+        ("max_file_mb", 0),
+        ("max_file_mb", 201),
+        ("max_pdf_pages", 0),
+        ("max_discovery_files", 0),
+    ],
+)
+def test_ingestion_setting_bounds(name: str, value: int) -> None:
+    with pytest.raises(ValidationError, match=name):
+        make_settings(**({"chunk_overlap": 0} | {name: value}))
+
+
+def test_ingestion_overlap_is_relative_to_chunk_size() -> None:
+    assert make_settings(chunk_size=200, chunk_overlap=50, max_file_mb=1).chunk_overlap == 50
+    with pytest.raises(ValidationError, match="LOCALMIND_CHUNK_OVERLAP"):
+        make_settings(chunk_size=200, chunk_overlap=51)
+
+
+@pytest.mark.parametrize("checkout", [True, False])
+def test_build_protected_locations_mocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkout: bool,
+) -> None:
+    import sys
+
+    import localmind
+    from localmind.config import build_protected_locations
+
+    package = tmp_path / "src" / "localmind" / "__init__.py"
+    package.parent.mkdir(parents=True)
+    package.touch()
+    if checkout:
+        (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(localmind, "__file__", str(package))
+    monkeypatch.chdir(tmp_path)
+    protected = build_protected_locations(make_settings(data_dir=Path("missing")))
+    assert protected.data_dir == tmp_path / "missing"
+    assert protected.repository_root == (tmp_path if checkout else None)
+    assert protected.python_prefix == Path(sys.prefix)
