@@ -976,6 +976,261 @@ Shared rules:
    - text-box content, headers, footers, notes and comments are excluded (see item 5);
    - page numbers do not exist in the format.
 
+### 7.2.1 Approved DOCX decisions A1–A9 (M2.3d-1)
+
+The M2.3d-1 implementation is `parsers/docx.py`, `DOCX_PARSER_VERSION = "docx-1"`.
+
+**Preflight (A1, A2, A8).** All checks run before `docx.Document` is called, and the first
+failure wins, in this order:
+1. `len(data) > max_file_bytes` gives `FILE_TOO_LARGE`.
+2. OLE magic gives `LEGACY_OR_ENCRYPTED_OFFICE`.
+3. An unreadable ZIP gives `CORRUPT_DOCUMENT`.
+4. `ZIP_LIMIT`, checked in this order: member count, then the sum of declared sizes, then the
+   per-member ratio for members over 1 MiB.
+5. **Every** member name is checked against `ZipInfo.orig_filename`, so neither Python's `\`
+   rewriting nor its NUL truncation can hide anything. The following give `CORRUPT_DOCUMENT`,
+   and are never normalized and accepted:
+   - an empty name, control characters or NUL, or `\`;
+   - a leading `/`, or a drive prefix;
+   - empty, `.` or `..` segments;
+   - case-insensitive duplicates (OPC part names are case-insensitive).
+6. An encrypted member (flag bit 0) gives `CORRUPT_DOCUMENT`.
+> **Superseded in M2.3d-2:** steps 7–8 below were replaced by the package-wide preflight in
+> §7.2.2. They are kept here as the M2.3d-1 record.
+
+7. A missing `word/document.xml` or `[Content_Types].xml` gives `CORRUPT_DOCUMENT`.
+8. The content type of `/word/document.xml` is read from `[Content_Types].xml` with a **local**
+   lxml parser (`resolve_entities=False`, `no_network=True`, `load_dtd=False`,
+   `huge_tree=False`); no global parser setting is changed. A matching `Override` wins over the
+   `Default`.
+   - A `.docm`, `.dotx` or `.dotm` main type gives `UNSUPPORTED_TYPE`.
+   - Any other type gives `CORRUPT_DOCUMENT`.
+
+   python-docx raises the same generic `ValueError` for all three, so its message is never used.
+
+Loader and traversal errors give `CORRUPT_DOCUMENT`: `ValueError`, `KeyError`, `TypeError`,
+`AttributeError`, `IndexError`, ZIP and codec errors, `lxml.etree.LxmlError` and
+`RecursionError`. The ZIP metadata checks are input guards, not memory or CPU isolation.
+
+**XML loading.** Verified on python-docx 1.2.0 with lxml 6.2.1:
+- `[Content_Types].xml`, the `.rels` parts, `document.xml` and the other XML parts are parsed with
+  `resolve_entities=False`;
+- a DTD with a `SYSTEM` entity in any of them reads no local file and fetches nothing;
+- external relationships are skipped.
+
+**Traversal (A5, A9).** The parser walks lxml elements in document order and never uses
+descendant extraction for text.
+- **Depth:** the body is depth 0. Entering a container (`w:sdt`, `w:sdtContent`, `w:customXml`,
+  `w:tbl`, `w:tr`, `w:tc`, `w:hyperlink`, `w:ins`, `w:moveTo`, `w:smartTag`, `w:fldSimple`) adds
+  1, and depth 65 gives `CORRUPT_DOCUMENT`. libxml2's own 256-level limit also gives
+  `CORRUPT_DOCUMENT`.
+- **Run text** follows python-docx's `CT_R.text` semantics: `w:t`, tab, break, carriage return,
+  non-breaking hyphen and positional tab. `w:delText`, `w:instrText` and drawings are never read.
+- **Included and excluded content:**
+  - `w:ins` and `w:moveTo` are included, including inside a hyperlink;
+  - `w:del` and `w:moveFrom` are excluded;
+  - content controls are included, and a control showing placeholder text (`w:showingPlcHdr`) is
+    skipped;
+  - `w:sdt` and `w:customXml` wrappers around rows and cells are descended.
+- **`mc:AlternateContent`** is never descended, so neither its Choice nor its Fallback is
+  extracted. This intentional loss of unsupported alternate content is recorded with
+  `DOCX_TEXTBOX_IGNORED` when it contains a text box.
+
+**Tables (A3, A4).**
+- A cell's paragraphs are joined with a space, cells with `" | "` and rows with `"
+"`.
+- A nested table is flattened in place: its cell texts are joined with a space inside the
+  enclosing cell.
+- A `gridSpan` cell appears once. Vertical-merge continuation cells (`w:vMerge` without a value,
+  or with value `continue`) and legacy `w:hMerge` continuation cells are skipped.
+- Empty cells and empty rows are omitted. **Omitted grid positions leave no placeholder**, so
+  column alignment is not preserved.
+
+**Headings (A7).**
+- The `w:pStyle` id is resolved to the style's `w:name` through the styles part, obtained
+  read-only with `part_related_by(RT.STYLES)`; `document.styles` is never used because it can
+  add a part.
+- `heading 1`–`heading 9` give heading levels 1–9, and `title` gives level 0.
+- Name matching is case-insensitive. There is no `basedOn` inheritance and no formatting
+  heuristic; anything else is a `paragraph`.
+
+**Warnings (A6).** Warnings are sorted, unique strings in `RawDocument.warnings`. Detection never
+returns text.
+
+| Warning | Raised when |
+|---|---|
+| `DOCX_TRACKED_CHANGES` | The body contains `w:ins`, `w:del`, `w:moveFrom` or `w:moveTo` |
+| `DOCX_TEXTBOX_IGNORED` | The body contains a WordprocessingML or VML `txbxContent` |
+| `DOCX_HEADER_FOOTER_OMITTED` | A header or footer part contains non-whitespace `w:t` text |
+| `DOCX_NOTES_OMITTED` | A footnotes or endnotes part contains non-whitespace `w:t` text |
+| `DOCX_COMMENTS_OMITTED` | A comments part contains non-whitespace `w:t` text |
+
+- Parts are found read-only, through `package.iter_parts()` and their content types.
+  `Section.header` and `Section.footer` are never accessed.
+- **Like F-3, these warnings are lost when the document ends as `NO_TEXT`.** This limitation is
+  tracked in §16.2.
+
+**Character limit:** see §7.2.2 (D-4). The M2.3d-1 limitations D-1 to D-3 are resolved in §7.2.2.
+
+### 7.2.2 DOCX hardening D-1 to D-4 (M2.3d-2)
+
+**Preflight order** (first failure wins; everything runs before `docx.Document`):
+
+1. `FILE_TOO_LARGE`.
+2. OLE magic → `LEGACY_OR_ENCRYPTED_OFFICE`.
+3. Unreadable ZIP → `CORRUPT_DOCUMENT`.
+4. `ZIP_LIMIT` (count, then declared total, then ratio).
+5. Member names (§7.2.1 step 5).
+6. Encrypted members.
+   **Compression-method allowlist (M2.3d-HF2):** after this, any member whose central-directory
+   `compress_type` is not stored (0) or deflated (8) gives `CORRUPT_DOCUMENT`. This applies to
+   every entry, directories included. Python 3.13 `zipfile` calls `decompress(data)` for bzip2 and
+   LZMA **without** a per-call output bound. Before this check, an 81-byte bzip2 member declaring
+   1 KiB pushed peak traced memory from 2.4 MiB to 127 MiB in the integrity pass. Word writes only
+   stored and deflated entries. The check runs before any member is opened.
+7. `[Content_Types].xml` and `_rels/.rels` must both exist.
+8. **Strict archive layout:** the data must start with a local header (`PK\x03\x04`) and the
+   smallest `header_offset` must be 0; prepended data gives `CORRUPT_DOCUMENT`.
+
+   **All-member integrity pass (M2.3d-HF, L-1):** directory entries hold no data. They are
+   skipped by this pass, but the name, encryption and method checks still apply to them. Every
+   non-directory member is read with
+   `ZipFile.open`, in central-directory order, in 64 KiB chunks until EOF. This includes binary,
+   empty and unreferenced members. Each chunk is discarded and nothing is written to disk.
+
+   - A running total above `max_docx_uncompressed_bytes` gives `ZIP_LIMIT` immediately.
+   - A CRC mismatch (detected by `zipfile`), a local-name mismatch, an overlap, a truncated stream
+     or an unsupported method gives `CORRUPT_DOCUMENT`.
+   - If the number of bytes returned is not equal to the declared `file_size`, the result is
+     `CORRUPT_DOCUMENT`.
+
+   The first failure stops the pass.
+9. **D-1, DTD rejection:** `[Content_Types].xml` and `_rels/.rels` are scanned first. Every other
+   XML member is then scanned, where an XML member is any member ending in `.xml` or `.rels`
+   (casefolded), or whose effective content type ends in `+xml` or is `application/xml` or
+   `text/xml`. The member name does not need to end in `.xml`.
+
+   Each scan streams the member (no extraction to disk) through a **local**
+   `lxml.etree.iterparse` with `resolve_entities=False`, `no_network=True`, `load_dtd=False`,
+   `dtd_validation=False` and `huge_tree=False`. The scan stops at the first start tag; a DOCTYPE
+   can appear only before it. Any doctype, internal subset or external DTD gives
+   `CORRUPT_DOCUMENT`, and so does any XML, encoding or ZIP read error.
+
+   The check is structured and encoding-aware: UTF-16 LE/BE and encoding declarations are handled
+   by libxml2. A literal `<!DOCTYPE` inside CDATA or escaped text is not rejected.
+10. **Content-type map:** OPC semantics, with no duplicate `Override` PartName and no duplicate
+    `Default` Extension. Duplicates are checked in two views, `str.lower()` (the key python-docx
+    1.2.0 uses) and `str.casefold()`. If the effective type of any member, or of the main part,
+    differs between the two views, the result is `CORRUPT_DOCUMENT`. This closes the case where
+    the loader treats a part as XML while the DTD scan does not (for example `straße` against
+    `STRASSE`).
+11. **D-2, main-part identity:** `_rels/.rels` must hold exactly one package-root
+    `officeDocument` relationship, and it must not be `TargetMode="External"`. The target must
+    contain no `\`, `:`, `?`, `#`, `%` or control character. After removing one leading `/`, its
+    segments must not be empty, `.` or `..`. The resulting member must exist **exactly**.
+
+    The effective type of that part is then checked: `WML_DOCUMENT_MAIN` continues; a
+    `.docm`/`.dotx`/`.dotm` main type gives `UNSUPPORTED_TYPE`; anything else gives
+    `CORRUPT_DOCUMENT`. The fixed `word/document.xml` requirement is removed: a decoy
+    `word/document.xml` is ignored.
+12. After loading, `document.part.partname` must equal the validated partname, otherwise
+    `CORRUPT_DOCUMENT`. Every accepted target resolves identically in python-docx 1.2.0
+    (`PackURI.from_rel_ref` joins with `/` and applies POSIX `abspath`).
+
+**D-3, table cells:** `\r` and `\n` inside cell paragraph text become spaces. A nested table
+inside a cell is flattened: each nested row becomes its cells joined by `" "`, and nested rows are
+joined by `" "`. Top-level `" | "` and `"\n"`, merged-cell deduplication and paragraph line breaks
+are unchanged.
+
+**D-4, incremental character budget:** while runs are read (paragraphs, cells, nested tables;
+each run counted once), a private budget keeps a **lower bound** of the normalized length. It
+counts characters that are L*/N*, have combining class 0 and are not Hangul V/T jamo
+(U+1160–U+11FF, U+D7B0–U+D7FF), plus 2 per block separator between counted blocks. NFC cannot
+merge or delete such characters. A unit test re-proves this over the installed Unicode tables, so
+the bound never over-counts.
+
+`TOO_MUCH_TEXT` is raised as soon as the bound exceeds `max_document_chars`, and a test shows that
+traversal stops early. The exact per-block normalized check is kept and remains authoritative. A
+document whose normalized length equals the limit still parses; this was probed on 150 random
+documents (exact limit accepted, limit − 1 rejected, no violations). This bounds extracted text
+only. It is **not** a process memory limit; D1 remains responsible for process isolation.
+
+**Adversarial behaviour (tested):**
+
+| Case | Outcome |
+|---|---|
+| Wrong CRC, declared size too large or too small, or truncated stream in a member **no relationship reaches** (M2.3d-HF) | `CORRUPT_DOCUMENT` (before M2.3d-HF: parsed) |
+| Local name differs from the central directory; central compression method 99 | `CORRUPT_DOCUMENT` |
+| Prepended bytes | `CORRUPT_DOCUMENT` |
+| Truncated deflate stream; CRC mismatch in a member that is **read** | `CORRUPT_DOCUMENT` |
+| Declared size smaller than the real data in a member that is **read** | `CORRUPT_DOCUMENT`; zipfile caps output at the declared size |
+| Duplicate names: exact, case-only, casefold-only | `CORRUPT_DOCUMENT` |
+| Missing internal relationship target | `CORRUPT_DOCUMENT` |
+| Invalid encoding declaration; declaration mismatch; nesting beyond 64 or 300 levels | `CORRUPT_DOCUMENT` |
+| ZIP64 within all limits | Parsed |
+| Bytes appended after the end record | Parsed; zipfile tolerates them, and every member is still validated |
+| Circular relationship graph | Parsed; python-docx tracks visited parts, so traversal is bounded |
+| External relationships; `w:altChunk` | Parsed; sockets blocked; altChunk content not extracted |
+| Text node over 10,000,000 characters | `TOO_MUCH_TEXT` |
+
+**Bounded ZIP integrity contract (Python 3.13.3 `zipfile`, verified by reading its source):**
+
+*Guaranteed and tested:*
+- Every non-directory member is decompressed through the standard reader before
+  `docx.Document` is called.
+- The bytes returned per member equal the declared `file_size`, and their CRC-32 equals the
+  declared CRC.
+- **Reader-visible bytes** are bounded. The bytes returned per member are capped at its
+  `file_size` (`data[:self._left]`), and the running total of returned bytes never exceeds
+  `max_docx_uncompressed_bytes`.
+- **Actual decompression work is bounded only per call**, not as a whole. Only stored and
+  deflated members are accepted, and each deflate call is limited by `max_length`
+  (64 KiB chunks).
+- This is **not** a process memory or CPU limit. Each member can be decompressed more than once
+  (see "Cost" below), and library buffers are not accounted for. Hard process limits remain the
+  responsibility of D1.
+- Every byte that python-docx or the DTD scan can later read has therefore been CRC-verified.
+
+*Not guaranteed. The standard library cannot detect these, and no custom ZIP parser is used:*
+1. **Logical EOF is reached at `file_size`, not at the end of the compressed stream.** A member
+   whose declared size is too small, with its CRC set to the CRC of the truncated prefix, is
+   accepted. The surplus compressed data is never decompressed or exposed. This is covered by a
+   known-limitation test.
+2. **Bytes inside `compress_size` after the end of a deflate stream are not validated.**
+3. **Local-header flags, method, sizes and CRC are not compared with the central directory.**
+   The local name and entry overlap are checked; everything else is taken from the central
+   directory.
+
+**Consequence:** the parser sees exactly the bytes the central directory describes, and those
+bytes are verified. Hidden or extra compressed data is never exposed to any component. The
+following are **not** claimed:
+- full structural ZIP validity;
+- complete validation of the compressed stream;
+- authenticity (CRC-32 detects corruption, not tampering).
+
+**Real documents remain prohibited** until every gate in §16.1 has passed, including D1 and the
+libxml2 reassessment (L-4).
+
+**Accepted limitations (M2.3d-HF decision):**
+
+- **L-2:** data after the end-of-central-directory record is tolerated (MVP).
+- **L-3:** percent-encoded relationship targets are rejected as `CORRUPT_DOCUMENT`.
+- **L-4:** libxml2 2.11.9 security verification on the Windows wheel remains a prerequisite for
+  real documents (§16.1).
+- **L-5:** `mc:AlternateContent` and textboxes are omitted on purpose.
+
+**Cost:** every member is decompressed twice in the worst case: once by the integrity pass, then
+again by the DTD scan (which reads the prolog only) and by package loading. Measured medians:
+
+| Package | Before M2.3d-HF | After M2.3d-HF |
+|---|---|---|
+| Small (17 members) | 22.0 ms | 23.0 ms |
+| 12 extra header/footer parts | 23.3 ms | 24.8 ms |
+| 5 × 1 MiB incompressible binaries | 30.1 ms | 40.1 ms |
+
+These are synthetic measurements on the development machine, not performance thresholds. The
+M2.3d-HF2 method check reads only metadata.
+
 ### 7.3 TXT (stdlib only)
 
 The decoding chain is deterministic and needs no detection library:
@@ -1660,3 +1915,8 @@ M2.2.** The exact dependency pins were approved in M2.3a (§9.1).
 | F-3 | Keep `PDF_UNMAPPED_GLYPHS` when a PDF ends as `NO_TEXT` | **Approved in principle; implement in M2.4.** §13.1 item 3 is currently met only in part. `parse()` records the warning on `RawDocument`, but `NoExtractableText` and `IngestionResult` cannot carry it, so `parse_pdf` loses it. M2.4 adds `warnings: tuple[str, ...] = ()` to `NoExtractableText` and a `warnings` field to `IngestionResult`, only after reviewing downstream compatibility (M3 storage, API contract). No code change in M2.3. |
 | F-4 | Separate encryption failures from codec or dependency failures | **Approved in principle; implement in M2.4, subject to review.** Under the existing contract, a `DependencyError` raised *after* encryption classification succeeded (unencrypted, or the supported RC4 subset) gives `CORRUPT_DOCUMENT`. A `DependencyError` during construction keeps `ENCRYPTED_UNSUPPORTED`. **Technical debt:** `CORRUPT_DOCUMENT` overstates the cause for a valid PDF that uses an unavailable decoder. A dedicated code needs an approved contract change. |
 | F-5 | Process-wide pypdf logging | **Documented** in §7 (Logging). No code change. |
+| A6/F-3 (D-5) | DOCX omission warnings on `NO_TEXT` | Same limitation as F-3: the five `DOCX_*` warnings are recorded on `RawDocument` but lost when normalization raises `NO_TEXT`. **M2.4 contract:** PDF and DOCX warnings on `NO_TEXT` must be preserved through one shared mechanism (the same `NoExtractableText` / `IngestionResult` change as F-3), not per parser. Deferred in M2.3d-2 by decision. |
+| R-1 | TXT parse time near `max_txt_bytes` | **Technical debt (M2.3b review).** A 20 MiB synthetic TXT takes about 7–14 s. `TOO_MUCH_TEXT` does not stop work early, because the per-line `normalize_text` cost dominates. Review in M2.4. No change to the public limits. |
+| R-2 | `txt.py` imports the private `normalize._unify_newlines` | **Technical debt.** Expose a supported internal helper, or document the coupling. No behaviour change. |
+| R-3 | Malformed BOM payload → `CORRUPT_DOCUMENT` | **Behaviour already in place (M2.3b).** A UTF-8 or UTF-16 BOM whose payload does not decode gives `CORRUPT_DOCUMENT`, not `BINARY_TEXT_FILE`. Record this in §7.3 in M2.4. |
+| H-0 | DOCX `Title` → `heading_level = 0` | **Accepted (M2.3d-2).** M2.4 must check it as `is not None`, never by truthiness, in the chunker `heading_path` and in M3 storage and serialization. |
