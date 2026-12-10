@@ -30,6 +30,7 @@ from .models import (
     pipeline_fingerprint,
 )
 from .path_guard import PathGuard, ValidatedFile
+from .pipeline import ingest_file
 
 __all__ = [
     "ApprovedRoot",
@@ -58,5 +59,6 @@ __all__ = [
     "UnsupportedFile",
     "ValidatedFile",
     "discover",
+    "ingest_file",
     "pipeline_fingerprint",
 ]

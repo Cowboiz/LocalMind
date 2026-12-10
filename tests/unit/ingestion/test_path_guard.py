@@ -1,9 +1,11 @@
 import hashlib
 import os
+import re
 import stat
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unicodedata import normalize
 
 import pytest
 
@@ -22,6 +24,51 @@ from localmind.ingestion import (
 )
 from localmind.ingestion import path_guard as pg
 from tests.unit.ingestion.conftest import DIRECTORY_ID, OS_MESSAGE, TEXT, assert_safe
+
+
+@pytest.mark.parametrize(
+    ("directory_id", "rel_path", "path_key", "path_ref"),
+    [
+        ("notes", "a/b.txt", "a/b.txt", "p_557caa38b87e0eaf"),
+        ("notes", "Tài liệu/ghi chú.txt", "Tài liệu/ghi chú.txt", "p_99e44935db54ea44"),
+        (
+            "notes",
+            normalize("NFD", "Tài liệu/ghi chú.txt"),
+            "Tài liệu/ghi chú.txt",
+            "p_99e44935db54ea44",
+        ),
+        ("docs", "Hợp đồng 2026.docx", "Hợp đồng 2026.docx", "p_5afabeac84b5ba92"),
+        ("x", "🙂/𝔸.pdf", "🙂/𝔸.pdf", "p_c03b387e03b7b8a8"),
+    ],
+)
+def test_path_identifiers_preserve_existing_hashes(
+    directory_id: str, rel_path: str, path_key: str, path_ref: str
+) -> None:
+    assert pg._path_identifiers(directory_id, rel_path) == (path_key, path_ref)
+
+
+@pytest.mark.parametrize("rel_path", ["a/\ud800.txt", "a/\udc80.txt"])
+def test_surrogate_identity_stable_but_path_rejected_before_io(
+    guard: PathGuard, monkeypatch: pytest.MonkeyPatch, rel_path: str
+) -> None:
+    path_key, path_ref = pg._path_identifiers(DIRECTORY_ID, rel_path)
+    assert path_key == rel_path
+    digest = hashlib.sha256("\x1f".join((DIRECTORY_ID, rel_path)).encode("utf-8", "surrogatepass"))
+    assert path_ref == f"p_{digest.hexdigest()[:16]}"
+    assert re.fullmatch(r"p_[0-9a-f]{16}", path_ref)
+    assert pg._path_identifiers(DIRECTORY_ID, rel_path) == (path_key, path_ref)
+
+    def unexpected_io(*args: object) -> None:
+        pytest.fail("A surrogate path reached filesystem validation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(guard, "verify_root", unexpected_io)
+        patch.setattr(os, "open", unexpected_io)
+        patch.setattr(os, "lstat", unexpected_io)
+        with pytest.raises(PathRejected) as caught:
+            guard.open_validated(DIRECTORY_ID, rel_path)
+    assert caught.value.code == ErrorCode.INVALID_PATH
+    assert_safe(caught.value, rel_path, repr(rel_path))
 
 
 @pytest.mark.parametrize(

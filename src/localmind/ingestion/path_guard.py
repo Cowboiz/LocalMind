@@ -103,7 +103,9 @@ def _file_type(name: str) -> FileType | None:
 
 def _path_identifiers(directory_id: str, rel_path: str) -> tuple[str, str]:
     path_key = normalize("NFC", rel_path)
-    digest = hashlib.sha256(f"{directory_id}\x1f{path_key}".encode()).hexdigest()
+    digest = hashlib.sha256(
+        f"{directory_id}\x1f{path_key}".encode("utf-8", "surrogatepass")
+    ).hexdigest()
     return path_key, f"p_{digest[:16]}"
 
 
