@@ -363,6 +363,83 @@ class TestRealPipeline:
         _assert_pickle_round_trip(result)
         _assert_private_diagnostics(caplog, root, name, result.error)
 
+    def test_pdf_replacement_only_preserves_no_text_warning(
+        self, root: Path, guard: PathGuard, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        name = f"{PRIVATE_NAME}.pdf"
+        path = root / name
+        data = build_pdf([PageSpec(("\ufffd\ufffd",), to_unicode=True)])
+        path.write_bytes(data)
+
+        result = ingest_file(guard, DIRECTORY_ID, name, LIMITS)
+
+        _assert_failure(
+            result, ErrorCode.NO_TEXT, status="no_text", warnings=("PDF_UNMAPPED_GLYPHS",)
+        )
+        _assert_validated(result, path, data, "pdf", LIMITS)
+        _assert_private_diagnostics(caplog, root, name, result.error)
+        diagnostics = f"{result.warnings!r} {result.error!r} {caplog.text}"
+        assert "\ufffd" not in diagnostics
+        assert r"\ufffd" not in diagnostics.lower()
+
+    @pytest.mark.parametrize(
+        "outcome", ["parsed", "corrupt-pdf", "per-call-limit", "unexpected-parser-error"]
+    )
+    def test_real_handle_closes_on_pipeline_exit(
+        self, root: Path, guard: PathGuard, monkeypatch: pytest.MonkeyPatch, outcome: str
+    ) -> None:
+        suffix = ".pdf" if outcome == "corrupt-pdf" else ".txt"
+        path = root / f"{PRIVATE_NAME}{suffix}"
+        path.write_bytes(TEXT)
+        limits = replace(LIMITS, max_file_bytes=2) if outcome == "per-call-limit" else LIMITS
+        real_open = guard.open_validated
+        opened: list[ValidatedFile] = []
+
+        def record_open(directory_id: str, rel_path: str) -> ValidatedFile:
+            validated = real_open(directory_id, rel_path)
+            assert validated._fd is not None
+            opened.append(validated)
+            return validated
+
+        monkeypatch.setattr(guard, "open_validated", record_open)
+
+        if outcome == "unexpected-parser-error":
+            unexpected = RuntimeError("Unexpected synthetic parser failure")
+
+            def fail_parser(data: bytes, call_limits: IngestionLimits) -> ParsedDocument:
+                assert data == TEXT
+                assert call_limits == limits
+                assert len(opened) == 1 and opened[0]._fd is None
+                raise unexpected
+
+            monkeypatch.setattr(pipeline, "parse_txt", fail_parser)
+            with pytest.raises(RuntimeError) as caught:
+                ingest_file(guard, DIRECTORY_ID, path.name, limits)
+            assert caught.value is unexpected
+            assert_safe(caught.value, path.name, str(root))
+        else:
+            result = ingest_file(guard, DIRECTORY_ID, path.name, limits)
+            if outcome == "corrupt-pdf":
+                _assert_failure(result, ErrorCode.CORRUPT_DOCUMENT)
+            elif outcome == "per-call-limit":
+                _assert_failure(
+                    result,
+                    ErrorCode.FILE_TOO_LARGE,
+                    message="The file exceeds the size limit of 2 bytes.",
+                )
+            else:
+                assert result.status == "parsed"
+                assert result.error is None
+
+        assert len(opened) == 1
+        assert opened[0]._fd is None
+        if sys.platform == "win32":
+            # Rename success supports the closure check but is not proof under every sharing mode.
+            moved = path.rename(path.with_stem("renamed"))
+            moved.unlink()
+            assert not path.exists()
+            assert not moved.exists()
+
     def test_missing_root_propagates(
         self, root: Path, guard: PathGuard, caplog: pytest.LogCaptureFixture
     ) -> None:

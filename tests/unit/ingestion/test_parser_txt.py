@@ -17,6 +17,7 @@ from localmind.ingestion.models import IngestionLimits, TextBlock
 from localmind.ingestion.normalize import RawBlock, RawDocument
 from localmind.ingestion.parsers import TXT_PARSER_VERSION, parse_txt
 from localmind.ingestion.parsers.txt import parse
+from tests.unit.ingestion.conftest import assert_safe
 
 _LIMITS = IngestionLimits()
 _VIETNAMESE = "Tiếng Việt"
@@ -98,6 +99,28 @@ def test_typed_errors_hide_fixture_content(
     with pytest.raises(error_type) as caught:
         parse_txt(data, _LIMITS)
     _assert_safe(caught.value, code, data)
+
+
+@pytest.mark.parametrize(
+    ("bom", "encoding", "suffix"),
+    [
+        (BOM_UTF16_LE, "utf-16-le", b"\x00\xd8"),
+        (BOM_UTF16_LE, "utf-16-le", b"\x00\xdc"),
+        (BOM_UTF16_BE, "utf-16-be", b"A"),
+        (BOM_UTF16_BE, "utf-16-be", b"\xdc\x00"),
+    ],
+    ids=["le-unpaired-high", "le-unpaired-low", "be-odd-byte-count", "be-unpaired-low"],
+)
+def test_malformed_utf16_bom_does_not_fall_back(bom: bytes, encoding: str, suffix: bytes) -> None:
+    marker = _PRIVATE_MARKER.decode("ascii")
+    encoded_marker = marker.encode(encoding)
+    data = bom + encoded_marker + suffix
+
+    with pytest.raises(CorruptDocument) as caught:
+        parse_txt(data, _LIMITS)
+
+    assert caught.value.code == ErrorCode.CORRUPT_DOCUMENT
+    assert_safe(caught.value, marker, repr(encoded_marker)[2:-1], repr(data))
 
 
 def test_cp1258_combining_tones_compose_to_nfc() -> None:
