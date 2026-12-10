@@ -134,6 +134,7 @@ class IngestionResult:
     document: ParsedDocument | None
     chunks: tuple[DocumentChunk, ...]
     error: ErrorInfo | None
+    warnings: tuple[str, ...] = ()
 
 
 def pipeline_fingerprint(file_type: FileType, limits: IngestionLimits) -> str:  # pragma: no cover

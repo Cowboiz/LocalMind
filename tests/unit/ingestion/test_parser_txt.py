@@ -135,6 +135,15 @@ def test_no_text_policy_also_rejects_punctuation_and_symbol_only_documents(data:
     _assert_safe(caught.value, ErrorCode.NO_TEXT, data)
 
 
+@pytest.mark.parametrize("data", [b" \xa0\t", b"\x85\x97 !"])
+def test_legacy_no_text_preserves_encoding_warning(data: bytes) -> None:
+    assert parse(data, _LIMITS).encoding == "cp1258"
+    with pytest.raises(NoExtractableText) as caught:
+        parse_txt(data, _LIMITS)
+    _assert_safe(caught.value, ErrorCode.NO_TEXT, data)
+    assert caught.value.warnings == (_LEGACY_WARNING,)
+
+
 def test_file_size_limit_checks_before_decoding() -> None:
     limits = replace(IngestionLimits(), max_txt_bytes=2)
     assert parse_txt(b"OK", limits).text == "OK"

@@ -123,7 +123,10 @@ def test_real_no_text(pages: list[PageSpec]) -> None:
     assert raw.empty_pages == tuple(range(1, len(pages) + 1))
     if pages[0].to_unicode:
         assert raw.warnings == (UNMAPPED,)
-    _assert_failure(data, ErrorCode.NO_TEXT)
+    with pytest.raises(NoExtractableText) as caught:
+        parse_pdf(data, LIMITS)
+    _assert_safe(caught.value, ErrorCode.NO_TEXT)
+    assert caught.value.warnings == ((UNMAPPED,) if pages[0].to_unicode else ())
 
 
 @pytest.mark.parametrize(
@@ -208,6 +211,27 @@ def test_real_scoped_flate_limit(monkeypatch: pytest.MonkeyPatch, flate_xref: bo
         "PDF_PYPDF_CONFIGURATION",
         replace(pdf.PDF_PYPDF_CONFIGURATION, zlib_maximum_output_length=16),
     )
+    _assert_failure(data, ErrorCode.CORRUPT_DOCUMENT)
+
+
+@pytest.mark.parametrize("xref", [False, True], ids=["content", "xref"])
+def test_real_missing_brotli_dependency(monkeypatch: pytest.MonkeyPatch, xref: bool) -> None:
+    data = build_pdf([PageSpec((SECRET,), flate=not xref)], flate_xref=xref)
+    # Leave stream lengths and object offsets intact. The missing dependency is checked
+    # before the decoder reads the payload, so the existing bytes are sufficient.
+    data = data.replace(b"/Filter /FlateDecode >>", b"/Filter /BrotliDecode>>", 1)
+    monkeypatch.setattr(pypdf.filters, "find_spec", lambda _: None)
+    pypdf.filters.BrotliDecode._check_brotli_available.cache_clear()
+    if xref:
+        # The constructor wraps stream decoding failures in PdfReadError.
+        with pytest.raises(PdfReadError, match="Trailer cannot be read") as caught:
+            pypdf.PdfReader(io.BytesIO(data), strict=False)
+        assert isinstance(caught.value.__cause__, DependencyError)
+        assert "brotli is required" in str(caught.value.__cause__)
+    else:
+        reader = pypdf.PdfReader(io.BytesIO(data), strict=False)
+        with pytest.raises(DependencyError, match="brotli is required"):
+            reader.pages[0].extract_text()
     _assert_failure(data, ErrorCode.CORRUPT_DOCUMENT)
 
 
@@ -590,11 +614,10 @@ def test_real_no_library_logs(caplog: pytest.LogCaptureFixture, capsys) -> None:
 @pytest.mark.parametrize(
     ("stage", "exception", "code"),
     [
-        ("init", DependencyError, _UNSUPPORTED),
-        # Only the dedicated policy exception identifies unsupported encryption.
+        ("init", DependencyError, ErrorCode.CORRUPT_DOCUMENT),  # F-4: test-module origin
         ("init", NotImplementedError, ErrorCode.CORRUPT_DOCUMENT),
         ("init", pdf._UnsupportedEncryption, _UNSUPPORTED),
-        ("extract", DependencyError, _UNSUPPORTED),
+        ("extract", DependencyError, ErrorCode.CORRUPT_DOCUMENT),  # F-4: test-module origin
         ("extract", FileNotDecryptedError, ErrorCode.ENCRYPTED),
         ("extract", NotImplementedError, ErrorCode.CORRUPT_DOCUMENT),
         *[
@@ -629,4 +652,29 @@ def test_mocked_error_mapping(
         monkeypatch.setattr(pypdf.PdfReader, "__init__", fail)
     else:
         monkeypatch.setattr(pypdf.PageObject, "extract_text", fail)
+    _assert_failure(build_pdf([PageSpec((SECRET,))]), code)
+
+
+@pytest.mark.parametrize("stage", ["init", "extract"])
+@pytest.mark.parametrize(
+    ("origin", "code"),
+    [
+        ("pypdf._crypt_providers._fallback", _UNSUPPORTED),
+        ("pypdf.filters", ErrorCode.CORRUPT_DOCUMENT),
+        ("unknown_pdf_module", ErrorCode.CORRUPT_DOCUMENT),
+    ],
+)
+def test_dependency_error_uses_innermost_origin(
+    stage: str, origin: str, code: ErrorCode, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    namespace = {"__name__": origin, "DependencyError": DependencyError, "message": LIBRARY_MESSAGE}
+    exec("def fail():\n    raise DependencyError(message)", namespace)  # noqa: S102
+
+    def call_dependency(*args, **kwargs):
+        namespace["fail"]()
+
+    if stage == "init":
+        monkeypatch.setattr(pypdf.PdfReader, "__init__", call_dependency)
+    else:
+        monkeypatch.setattr(pypdf.PageObject, "extract_text", call_dependency)
     _assert_failure(build_pdf([PageSpec((SECRET,))]), code)

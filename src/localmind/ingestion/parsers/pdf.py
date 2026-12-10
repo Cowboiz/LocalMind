@@ -2,6 +2,7 @@
 
 import ast
 import hashlib
+import importlib.util
 import inspect
 import io
 import logging
@@ -41,6 +42,8 @@ def _check_hook_compatibility(reader_cls: type[object]) -> None:
 
 
 _check_hook_compatibility(pypdf.PdfReader)
+if importlib.util.find_spec("pypdf._crypt_providers") is None:
+    raise ImportError("Incompatible PDF crypto provider layout") from None
 
 PDF_PARSER_VERSION = "pdf-1"
 PDF_PYPDF_CONFIGURATION = pypdf.Configuration(jbig2dec_binary=None, disable_legacy_handling=True)
@@ -156,8 +159,18 @@ def parse(data: bytes, limits: IngestionLimits) -> RawDocument:
                 ):
                     raise _UnsupportedEncryption
             return _extract(reader, limits)
-    except (_UnsupportedEncryption, DependencyError):
+    except _UnsupportedEncryption:
         code = ErrorCode.ENCRYPTED_UNSUPPORTED
+    except DependencyError as exc:
+        origin = exc.__traceback__
+        while origin is not None and origin.tb_next is not None:
+            origin = origin.tb_next
+        code = ErrorCode.CORRUPT_DOCUMENT
+        if origin is not None and origin.tb_frame.f_globals.get("__name__", "").startswith(
+            "pypdf._crypt_providers"
+        ):
+            code = ErrorCode.ENCRYPTED_UNSUPPORTED
+        del origin
     except FileNotDecryptedError:
         code = ErrorCode.ENCRYPTED
     except (

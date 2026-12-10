@@ -301,6 +301,23 @@ def test_real_no_text(package: bytes, content: str, caplog: pytest.LogCaptureFix
     _safe_failure(_body(package, content), NoExtractableText, ErrorCode.NO_TEXT, caplog)
 
 
+def test_real_no_text_preserves_omitted_header_footer_warning() -> None:
+    document = docx.Document()
+    section = document.sections[0]
+    section.header.paragraphs[0].text = _PRIVATE
+    section.footer.paragraphs[0].text = _PRIVATE
+    with pytest.raises(NoExtractableText) as caught:
+        parse_docx(_save(document), _LIMITS)
+    assert caught.value.warnings == ("DOCX_HEADER_FOOTER_OMITTED",)
+
+
+def test_real_no_text_preserves_tracked_deletion_warning(package: bytes) -> None:
+    content = f"<w:p><w:del>{_run(_PRIVATE)}</w:del></w:p>"
+    with pytest.raises(NoExtractableText) as caught:
+        parse_docx(_body(package, content), _LIMITS)
+    assert caught.value.warnings == ("DOCX_TRACKED_CHANGES",)
+
+
 def _with_content_type(package: bytes, content_type: str | None, *, default: bool = False) -> bytes:
     root = etree.fromstring(_member(package, _TYPES))
     override = next(child for child in root if child.get("PartName") == f"/{_MAIN}")

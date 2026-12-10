@@ -130,6 +130,16 @@ class CorruptDocument(IngestionError):  # noqa: N818
 class NoExtractableText(IngestionError):  # noqa: N818
     status = "no_text"
 
+    def __init__(
+        self,
+        code: ErrorCode,
+        safe_message: str | None = None,
+        *,
+        warnings: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(code, safe_message)
+        self.warnings = tuple(sorted(set(warnings)))
+
 
 class ParseTimeout(IngestionError):  # noqa: N818
     pass

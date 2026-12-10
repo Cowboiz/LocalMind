@@ -73,7 +73,7 @@ def test_drop_empty_blocks_preserve_metadata_and_assign_code_point_spans() -> No
         ),
         page_count=4,
         empty_pages=(1, 3),
-        warnings=("Z_WARNING", "A_WARNING", "Z_WARNING"),
+        warnings=("PDF_UNMAPPED_GLYPHS", "DOCX_TRACKED_CHANGES", "PDF_UNMAPPED_GLYPHS"),
     )
     document = _normalize(raw)
 
@@ -81,7 +81,7 @@ def test_drop_empty_blocks_preserve_metadata_and_assign_code_point_spans() -> No
     assert document.file_type == "pdf"
     assert document.page_count == 4
     assert document.empty_pages == (1, 3)
-    assert document.warnings == ("A_WARNING", "Z_WARNING")
+    assert document.warnings == ("DOCX_TRACKED_CHANGES", "PDF_UNMAPPED_GLYPHS")
     assert document.text == "𝔘🙂\n\n A\n\nê"
     assert document.blocks == (
         TextBlock(0, "page", 2, None, 0, 6),
@@ -117,6 +117,32 @@ def test_no_text_requires_a_letter_or_number(text: str) -> None:
     with pytest.raises(NoExtractableText) as caught:
         _normalize(raw)
     assert caught.value.code == ErrorCode.NO_TEXT
+    assert caught.value.warnings == ()
+
+
+@pytest.mark.parametrize("text", ["", "Readable text"])
+def test_unknown_warning_is_rejected_with_a_fixed_message(text: str) -> None:
+    raw = RawDocument(
+        "txt", (RawBlock("text", None, None, text),), warnings=("synthetic-private-path.txt",)
+    )
+    with pytest.raises(ValueError, match="^Unknown ingestion warning code$"):
+        _normalize(raw)
+
+
+def test_no_text_preserves_only_sorted_unique_warnings() -> None:
+    raw = RawDocument(
+        "docx",
+        (RawBlock("text", None, None, "!?!"),),
+        warnings=("DOCX_TRACKED_CHANGES", "DOCX_TEXTBOX_IGNORED", "DOCX_TRACKED_CHANGES"),
+    )
+    with pytest.raises(NoExtractableText) as caught:
+        _normalize(raw)
+    error = caught.value
+    assert error.warnings == ("DOCX_TEXTBOX_IGNORED", "DOCX_TRACKED_CHANGES")
+    assert str(error) == repr(error) == "NO_TEXT: The document contains no extractable text."
+    assert error.args == (ErrorCode.NO_TEXT, "The document contains no extractable text.")
+    assert error.__cause__ is None
+    assert error.__context__ is None
 
 
 def test_number_other_satisfies_no_text_rule() -> None:

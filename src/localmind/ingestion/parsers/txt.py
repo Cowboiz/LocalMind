@@ -5,7 +5,7 @@ import unicodedata
 
 from ..errors import CorruptDocument, ErrorCode, ResourceLimitExceeded, UnsupportedFile
 from ..models import IngestionLimits, ParsedDocument
-from ..normalize import RawBlock, RawDocument, _unify_newlines, normalize_document, normalize_text
+from ..normalize import RawBlock, RawDocument, normalize_document, normalize_text, unify_newlines
 
 TXT_PARSER_VERSION = "txt-1"
 _LEGACY_WARNING = "TXT_LEGACY_ENCODING_GUESSED"
@@ -52,7 +52,7 @@ def parse(data: bytes, limits: IngestionLimits) -> RawDocument:
 
     blocks: list[RawBlock] = []
     lines: list[str] = []
-    for line in _unify_newlines(text).split("\n"):
+    for line in unify_newlines(text).split("\n"):
         if normalize_text(line):
             lines.append(line)
         elif lines:
