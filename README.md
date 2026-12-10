@@ -10,11 +10,48 @@ See `docs/` for the [PRD](docs/PRD.md), [architecture](docs/ARCHITECTURE.md),
 
 **M1 Chat** + **M1.5 hardening**: chat with a local Ollama model, conversations stored in SQLite,
 web UI with explicit Live/Mock modes. **M1b**: conversation history — list, reopen, delete
-(with confirmation), restored after a page reload. Next: M2 (document ingestion).
+(with confirmation), restored after a page reload.
+
+**M2 Ingestion core (backend library, synthetic testing only):** secure file access, PDF/DOCX/TXT
+text extraction and deterministic chunking are implemented and tested, but **not yet connected**
+to the API or UI. There is no document indexing, embedding, search or document Q&A yet (M3–M4).
+Do not point it at real personal documents: production gates are still open (see below).
+Next: M2.5 final acceptance, then M3 (embeddings and indexing jobs).
+
+## Document ingestion (M2, developer preview)
+
+What exists in `src/localmind/ingestion/` ([design](docs/DESIGN_M2.md)):
+- **Formats:** `.pdf` (text layer via pypdf), `.docx` (body paragraphs and tables via
+  python-docx), `.txt` (UTF-8 with or without BOM, UTF-16 with BOM, cp1258/cp1252 fallback).
+- **Safe file access:** only files under approved directories; paths with traversal, UNC/device
+  forms, alternate data streams, reserved, hidden, system or temporary names, links, junctions
+  and hard links are refused; each file is read once through a validated handle and hashed.
+- **Processing:** Unicode normalization (NFC), per-page PDF text, DOCX headings (including
+  `Title`), deterministic ~1,000-character chunks with 150 overlap that never cross PDF pages, and
+  stable chunk ids that change when content, path or pipeline versions change.
+- **Errors:** every per-file problem becomes a typed code (for example `ENCRYPTED`,
+  `CORRUPT_DOCUMENT`, `NO_TEXT`, `FILE_TOO_LARGE`) with a fixed message; no document text, file
+  names or paths are logged.
+
+Current limitations:
+- No OCR: scanned or image-only PDFs give `NO_TEXT`. Multi-column layouts and tables are
+  flattened. PDFs with AES or other non-RC4 encryption, or with a user password, are rejected.
+- DOCX headers, footers, notes, comments and text boxes are not extracted (a warning is recorded).
+  Legacy `.doc` files are rejected.
+- Old Vietnamese 8-bit encodings (VNI, TCVN3, VISCII) are not detected and can produce garbled text.
+- Large TXT files (near 20 MiB) are slow, about 7–14 s.
+- Parsing runs in-process, without a timeout or memory cap. A bounded subprocess (D1), a
+  filesystem race review (D4), a libxml2 check (L-4) and safe deletion handling in M3 are required
+  before any real document is processed. These protections are not complete defences against
+  malicious documents.
+
+Parser dependencies are pinned in `pyproject.toml` and installed by `pip install -e ".[dev]"`:
+`pypdf==7.2.0`, `python-docx==1.2.0`, `lxml==6.2.1`. `cryptography` is not required.
 
 ## Requirements
 
-- Windows 10/11, Python 3.12+, Node.js 20+ (frontend dev server and tests; no npm packages)
+- Windows 10/11, Python 3.12+ (developed and tested on 3.13.3), Node.js 20+ (frontend dev
+  server and tests; no npm packages)
 - [Ollama](https://ollama.com) running locally
 
 ## Setup (PowerShell)
@@ -57,7 +94,7 @@ Ollama or driver update. Use models you already have (`ollama list`) and set the
 ## Development
 
 ```powershell
-pytest                 # backend + tools tests
+pytest                 # backend + tools tests (ingestion tests use synthetic files only)
 ruff check .
 mypy src
 cd frontend; npm test  # frontend tests (node --test)

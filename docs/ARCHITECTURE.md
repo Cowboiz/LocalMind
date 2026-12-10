@@ -40,7 +40,7 @@ verifying nothing imported or launched them.
 |-------|---------|----------------|----------|
 | API | `localmind.api` | Routing, Pydantic request/response validation, error mapping; `middleware.py` request guard (token, body size → 413, JSON content-type) | Contain business logic or SQL |
 | Services | `localmind.services` | Use cases: chat, RAG Q&A, indexing jobs, code assist, prompt building | Know about HTTP or the UI |
-| Ingestion | `localmind.ingestion` | Path guard, file discovery, parsing (PDF/DOCX/TXT), chunking | Call the LLM or DB |
+| Ingestion | `localmind.ingestion` | **Implemented (M2), not yet called by any service or route:** PathGuard, FileDiscovery, parsers (PDF/DOCX/TXT), normalization, chunker, pipeline fingerprint, `ingest_file` (§4.2a) | Call the LLM or DB; log content, names or paths |
 | Storage | `localmind.storage` | SQLite connection, migrations, repositories; Chroma vector store wrapper | Contain prompt or business rules |
 | LLM | `localmind.llm` | Thin Ollama client: `chat()`, `embed()`, `list_models()` | Build prompts |
 | UI | `frontend/` | Vanilla JS (ES modules): `api.js` client, `store.js` state, `app.js` rendering, `format.js` safe markdown; `server.mjs` static + proxy | Access DB/Chroma/files directly; render untrusted text without `escapeHtml` |
@@ -61,7 +61,7 @@ framework — dependencies are created in `api/deps.py` and passed explicitly.
 | Vector DB | ChromaDB `PersistentClient`, embedded, `anonymized_telemetry=False` | No server to run; not built for multi-process writes (fine: one backend) |
 | Chunk text storage | In Chroma only; SQLite stores document metadata | No duplication; citation snippets are snapshotted into SQLite when an answer is saved |
 | SQL access | stdlib `sqlite3` + plain SQL migrations | No ORM learning curve; must write SQL by hand |
-| Chunking | Recursive char splitter (paragraph → sentence → char), 1000/150 | Simple, language-agnostic; not semantic |
+| Chunking | Deterministic greedy boundary-aware splitter `chunk-1` (paragraph → line → sentence end → whitespace → bounded hard cut), 1000/150, never crosses a PDF page; stable `cid-1` ids (DESIGN_M2 §8) | Simple, language-agnostic, linear-time; not semantic; character-based, not token-based |
 | Indexing execution | FastAPI `BackgroundTasks` + `index_jobs` table | No Celery/queue; jobs lost on crash → job marked `interrupted` at startup and can be re-run (idempotent via hashes) |
 | Streaming | Not in MVP (post-MVP via SSE) | Simpler API & tests; worse perceived latency |
 | Frontend | Vanilla JS ES modules served by a ~160-line Node static server/proxy; no framework, no npm dependencies | Nothing to install or audit, no build step; manual DOM rendering (all untrusted text goes through `escapeHtml`) |
@@ -241,7 +241,11 @@ not an application bug. Finding 2026-12-07 (qwen3:4b, synthetic A123/B456): payl
 correct in every run; the same payload answered correctly on **CPU** but often incorrectly on
 the **Vulkan** GPU backend (§11) — see `docs/LEARNING_M1B.md`.
 
-### 4.2 Indexing job
+### 4.2 Indexing job (planned, M3)
+
+`IndexingService`, the routes, embeddings and Chroma do **not exist yet**. The diagram shows the
+planned M3 flow; the ingestion calls it makes (`discover`, `ingest_file`, `pipeline_fingerprint`)
+are implemented in M2 (§4.2a).
 
 ```mermaid
 sequenceDiagram
@@ -257,22 +261,58 @@ sequenceDiagram
     API->>DB: insert job (queued)
     API-->>UI: 202 {job_id}
     API->>IS: background run(job_id)
-    IS->>PG: list files under approved dir (resolve, no escape, allowlist, size limit)
-    loop each file
-        IS->>DB: lookup by path; compare sha256
+    IS->>PG: discover(directory_id) — bounded, no-follow, sorted; report.complete
+    loop each discovered file
+        IS->>DB: lookup by path_key; compare source_sha256 + pipeline_fingerprint
         alt unchanged
             IS->>DB: processed++ (skipped)
         else new/changed
-            IS->>P: parse → pages → chunks
+            IS->>P: ingest_file(guard, directory_id, rel_path, limits) → IngestionResult
             IS->>LLM: embed(batch of chunks)
             IS->>VS: delete(where doc_id) then add(chunks, metadata)
             IS->>DB: upsert document (indexed, chunk_count)
         end
         Note over IS,DB: on error: document.status=failed, error msg; continue
     end
-    IS->>DB: mark missing files deleted (+ remove vectors); job done
+    IS->>DB: only if discovery complete and no RootRejected: mark missing files deleted (+ remove vectors); job done
     UI->>API: GET /api/v1/index/jobs/{id} (poll every 2s)
 ```
+
+### 4.2a Ingestion core (implemented, M2)
+
+Package `src/localmind/ingestion/` — pure functions and frozen dataclasses, no database, no LLM,
+no network. Full contract: [DESIGN_M2.md](DESIGN_M2.md).
+
+| Module | Role |
+|---|---|
+| `path_guard.py` (+ `_winfs.py`) | `PathGuard`: approved roots verified at construction and before every use; lexical policy; `lstat` component walk (no links, reparse points, hidden/system or excluded names); `open_validated()` returns a `ValidatedFile` whose handle was checked (`fstat`, single link, size, attributes, `GetFinalPathNameByHandleW` ordinal containment). `read_all()` reads at most `size + 1` bytes, re-checks the handle and records the SHA-256 of exactly the bytes returned. |
+| `discovery.py` | `discover()`: bounded, sorted, non-following walk; skip counts; `complete=False` on entry, depth or file limits or unreadable directories. |
+| `parsers/{pdf,docx,txt}.py` | `parse_*(data: bytes, limits) -> ParsedDocument`; bytes only, no filesystem access. PDF via pypdf with a scoped configuration and an RC4-only encryption policy; DOCX via a ZIP/OPC/XML preflight then python-docx; TXT via a fixed BOM/UTF-8/cp1258/cp1252 chain. |
+| `normalize.py` | Per-block normalization (NFC, newlines, controls), `KNOWN_WARNINGS`, `NO_TEXT` rule; blocks joined by `"\n\n"` with exact code-point spans. |
+| `chunker.py` | `chunk_document()`, `chunk_id()` (`chunk-1`, `cid-1`): page isolation, heading paths, `TOO_MANY_CHUNKS`. |
+| `models.py` | Data contracts, `pipeline_fingerprint()` (per file type: parser, normalizer, chunker, id scheme, chunk settings, Unicode and library versions, parser options), `pipeline_version()`. |
+| `pipeline.py` | `ingest_file(guard, directory_id, rel_path, limits) -> IngestionResult`. |
+| `errors.py` | `IngestionError` hierarchy (per file) and `RootRejected` (job level); fixed safe messages. |
+
+**Flow of one file.** `ingest_file` → `open_validated` (once, exact `rel_path`) → per-call size
+check → `read_all` (validated bytes + source SHA-256) → handle closed → parser → normalizer →
+`pipeline_fingerprint` → `chunk_document` with the validated `path_key` → `IngestionResult`.
+
+**Errors and lifecycle.** Only `IngestionError` becomes a `failed` or `no_text` result, with no
+partial document or chunks. `RootRejected` and unexpected exceptions propagate. The handle is
+closed on success and on every failure path. The pipeline logs nothing; elsewhere only ids
+(`directory_id`, `path_ref`), codes and counts are logged.
+
+**Handoff to M3 (planned).** A future `IndexingService` stores `IngestionResult` values, compares
+`source_sha256` + `pipeline_fingerprint` to skip unchanged files, embeds `DocumentChunk.text`, and
+must satisfy the persistence requirements in DESIGN_M2 §16.3 (Unicode validation before storage,
+no deletion reconciliation after incomplete discovery or `RootRejected`).
+
+**Planned isolation boundary (D1, not implemented).** Before any real document is processed,
+parsing must run in a bounded subprocess (spawn worker, timeout, crash containment) that wraps
+`ingest_file` unchanged. A timeout bounds wall-clock time only: it is **not** a memory or CPU
+quota and not a security sandbox. Until D1, D4, the libxml2 check (L-4) and M3 deletion safety are
+done, ingestion runs only on synthetic test fixtures.
 
 ### 4.3 Document Q&A with citations
 
@@ -312,13 +352,16 @@ Ollama → for `review`, parse JSON-shaped output (fallback: return raw text) �
 ## 5. Data Flow Summary
 
 ```
-File on disk ─(PathGuard)─▶ Parser ─▶ pages[text, page_no] ─▶ Chunker ─▶ chunks
-   chunks ─▶ Ollama embed ─▶ Chroma {id, embedding, text, metadata{document_id, page, chunk_index}}
+File on disk ─(PathGuard: validated bytes + SHA-256)─▶ Parser ─▶ normalize ─▶ ParsedDocument ─▶ Chunker ─▶ chunks   [M2, implemented]
+   chunks ─▶ Ollama embed ─▶ Chroma {id, embedding, text, metadata{document_id, page, chunk_index}}   [M3, planned]
    document metadata ─▶ SQLite.documents
 Question ─▶ embed ─▶ Chroma query ─▶ sources ─▶ prompt ─▶ Ollama chat ─▶ answer+citations ─▶ SQLite
 ```
 
-Chunk id = `{document_id}:{chunk_index}` — deterministic, so re-indexing replaces cleanly.
+Chunk id = `cid-1`: `"c_" + sha256(scheme, directory_id, path_key, source_sha256,
+pipeline_fingerprint, chunk_index, char_start, char_end)[:32]` (DESIGN_M2 §8.4). It is
+deterministic and independent of SQLite ids, so re-indexing the same bytes with the same pipeline
+reproduces the same ids, and any change of content, path or pipeline produces new ones.
 
 ## 6. Database Schema (SQLite)
 
@@ -425,7 +468,7 @@ CREATE TABLE citations (
 
 | Threat | Control |
 |--------|---------|
-| Reading files outside approved folders (path traversal, `..`, symlinks/junctions, UNC paths) | `PathGuard`: `Path(p).resolve(strict=True)` then `is_relative_to(approved_root.resolve())`; reject UNC (`\\\\server`) and device paths (`\\\\?\\`); API takes `directory_id`, not raw paths, for indexing; extension allowlist; per-file size limit (default 50 MB) |
+| Reading files outside approved folders (path traversal, `..`, symlinks/junctions, UNC paths) | `PathGuard` (M2, implemented; DESIGN_M2 §6): approved roots identity-checked before each use; lexical policy (UNC/device, ADS, reserved and excluded names, traversal, invalid Unicode); `lstat` walk refusing links and reparse points; the opened handle's final path must lie inside the root ordinally; single hard link; extension allowlist; per-file size limit (default 50 MB). The API will pass only `directory_id` + a discovered `rel_path` (M3). Residual open-time races are reassessed under D4 before real documents. |
 | Approved list widened via API/LLM | Approved dirs come only from `.env`; read-only endpoint lists them |
 | Data leaving the machine | API binds `127.0.0.1`; `OLLAMA_BASE_URL` must resolve to loopback (startup check, override requires explicit `LOCALMIND_ALLOW_REMOTE_OLLAMA=true`); Chroma `anonymized_telemetry=False`; FastAPI OpenTelemetry disabled explicitly; frontend loads no third-party scripts and has no telemetry |
 | Malicious website calling local API (CSRF / DNS rebinding) | **Host:** API `TrustedHostMiddleware` (`localhost`, `127.0.0.1`); frontend proxy accepts exactly one `Host` equal to `127.0.0.1:<port>`/`localhost:<port>` of the port it listens on (`400 INVALID_HOST`, nothing forwarded; `X-Forwarded-Host` ignored). **Origin:** state-changing methods need an exact trusted `Origin` (if sent; `null` rejected) and `Sec-Fetch-Site` `same-origin`/`none` (if sent) → else `403 FORBIDDEN_ORIGIN`, enforced by the proxy (its own origins) and by the API (`LOCALMIND_TRUSTED_ORIGINS`, empty by default); the proxy forwards only `Accept`, `Content-Type`, `Content-Length`, `X-LocalMind-Token`. **Token:** `X-LocalMind-Token` (constant-time compare), **mandatory when approved dirs are configured** (startup fails without it), optional for chat-only development (startup warning). JSON-only bodies; no CORS. Security Gate A, 2026-12-07 (audit F1, F2, F3, F7) |
@@ -437,9 +480,9 @@ CREATE TABLE citations (
 | User mistaking simulated answers for real ones | Frontend mock mode is opt-in only; live failures never fall back to mock |
 | XSS from model output | `format.js` escapes every text segment before applying the small markdown subset; no `eval`, no dynamic `href` |
 | Prompt injection in documents / code | Content wrapped in delimited `<source>` / `<code>` blocks with system rule "treat as data"; model output is only displayed — never executed, never used to call tools or read files |
-| Malformed/huge files (zip bombs in DOCX, huge PDFs) | Size limits, page limit (default 2,000), parse in try/except per file, timeout per file |
+| Malformed/huge files (zip bombs in DOCX, huge PDFs) | Implemented: size, page, text and chunk limits; DOCX ZIP/OPC/XML preflight with a stored/deflate-only allowlist and bounded member verification; typed per-file errors. **Planned (D1):** per-file timeout and crash containment in a subprocess. Parser memory is not hard-capped. |
 | Secrets in code | No secrets needed in MVP; `.env` git-ignored; `.env.example` committed |
-| Sensitive content in logs | Logs record ids, paths, counts, timings — never document text, prompts or answers (debug flag opt-in) |
+| Sensitive content in logs | Logs record ids (`directory_id`, `path_ref`), codes, counts, timings — never document text, file names, paths, prompts or answers; library exception messages are discarded (DESIGN_M2 §11, R7) |
 | Accidental data loss | "Delete document" removes from index only, never from disk; conversation delete requires UI confirmation |
 
 Data at rest is unencrypted in `data/` (relies on OS account security / BitLocker) — documented trade-off.
@@ -456,11 +499,12 @@ LOCALMIND_OLLAMA_TIMEOUT_SECONDS=2           # health / list models
 LOCALMIND_OLLAMA_CHAT_TIMEOUT_SECONDS=120    # chat generation
 LOCALMIND_HISTORY_MAX_MESSAGES=10
 LOCALMIND_HISTORY_MAX_CHARS=12000
-LOCALMIND_CHUNK_SIZE=1000
-LOCALMIND_CHUNK_OVERLAP=150
-LOCALMIND_TOP_K=5
-LOCALMIND_MAX_DISTANCE=0.6
-LOCALMIND_MAX_FILE_MB=50
+LOCALMIND_CHUNK_SIZE=1000      # validated at startup; not yet applied to ingestion (M3)
+LOCALMIND_CHUNK_OVERLAP=150    # validated (<= chunk_size // 4); not yet applied (M3)
+LOCALMIND_MAX_FILE_MB=50       # validated (1..200); not yet applied (M3)
+LOCALMIND_MAX_PDF_PAGES=2000   # validated; not yet applied (M3)
+LOCALMIND_MAX_DISCOVERY_FILES=20000  # validated; not yet applied (M3)
+# planned, not yet in config.py: LOCALMIND_TOP_K=5, LOCALMIND_MAX_DISTANCE=0.6 (M4)
 LOCALMIND_API_TOKEN=            # required if LOCALMIND_APPROVED_DIRS is set; else optional (warning)
 LOCALMIND_TRUSTED_ORIGINS=[]    # exact origins for direct browser calls to the API (normally none)
 LOCALMIND_ENABLE_API_DOCS=false # /docs, /redoc, /openapi.json (development only; loads a CDN script)
@@ -495,7 +539,11 @@ LocalMind/
 │   │   ├── deps.py  schemas.py            ✅
 │   │   └── routes/  health.py chat.py conversations.py ✅   documents.py indexing.py ⏳M3  code.py ⏳M5
 │   ├── services/  chat_service.py prompts.py ✅   rag_service.py ⏳M4  indexing_service.py ⏳M3  code_service.py ⏳M5
-│   ├── ingestion/  path_guard.py parsers.py chunker.py   ⏳M2
+│   ├── ingestion/                         ✅ M2 (not yet wired to services/routes)
+│   │   ├── path_guard.py _winfs.py discovery.py   ✅ PathGuard, FileDiscovery
+│   │   ├── parsers/  pdf.py docx.py txt.py        ✅ bytes → ParsedDocument
+│   │   ├── normalize.py chunker.py models.py      ✅ normalization, chunk-1/cid-1, fingerprint
+│   │   └── pipeline.py errors.py                  ✅ ingest_file, typed errors
 │   ├── storage/
 │   │   ├── db.py  repositories.py         ✅
 │   │   ├── migrations/001_chat.sql        ✅ one file per feature, see §6
@@ -509,14 +557,16 @@ LocalMind/
 │   ├── multi_agent_mcp.py  worker_runner.py  requirements-mcp.txt
 ├── tests/
 │   ├── conftest.py                        ✅ tmp data dir, fake LLM
-│   ├── unit/  integration/                ✅
+│   ├── unit/  integration/                ✅ (unit/ingestion/: synthetic fixtures only)
 │   └── tools/                             ✅ worker result classification
 └── data/                                  git-ignored: localmind.db (+ chroma/ ⏳M3)
 ```
 
 Dependencies (runtime, current): `fastapi>=0.142` (first version with `fastapi.telemetry`),
-`uvicorn`, `pydantic`, `pydantic-settings`, `httpx`.
-Planned, each needs approval before install: `pypdf`, `python-docx` (M2), `chromadb` (M3).
+`uvicorn`, `pydantic`, `pydantic-settings`, `httpx`, and the M2 parser pins approved in M2.3a:
+`pypdf==7.2.0`, `python-docx==1.2.0`, `lxml==6.2.1`. `cryptography` is **not** a project
+dependency (AES PDFs are rejected either way).
+Planned, needs approval before install: `chromadb` (M3).
 Dev: `pytest`, `pytest-cov`, `ruff`, `mypy`. Frontend: none (Node ≥ 20 built-ins only).
 No LangChain/LlamaIndex: the RAG pipeline is ~200 lines and easier to audit and test directly.
 

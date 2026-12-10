@@ -1,8 +1,14 @@
 # LocalMind — M2 Design Contract: Secure, Deterministic Document Ingestion
 
 Status: **APPROVED — M2.2 design-ready** · amendment 2 (2026-12-08): all design decisions
-D1–D10 settled (§16); review items R1–R8 resolved. Exact parser dependency pins remain subject to
-owner approval in M2.3 (§9) · Baseline `f087adb` (Security Gates A and B) · 2026-12-08
+D1–D10 settled (§16); review items R1–R8 resolved. Exact parser dependency pins were approved in
+M2.3a (§9.1) · Baseline `f087adb` (Security Gates A and B) · 2026-12-08
+
+**Implementation status (amendment 3, M2.4-T4, 2026-12-10).** M2.2 to M2.4-T3 are implemented and
+integrated on `feature/chat-m1` (last code commit `b362a97`). Where the text and the accepted code
+disagreed, the text now records the implemented behaviour; §16.3 lists the alignment. The ingestion
+package is **stable for synthetic testing only**. The §16.1 gates (D1, D4, L-4 libxml2, M3 deletion
+safety) are open: no real document may be processed, and nothing in M2 is production-ready.
 Scope: M2 only — PathGuard, FileDiscovery, parsers (PDF, DOCX, TXT), normalization, Chunker,
 typed errors, and a pure `ingest_file()` pipeline. **Out of scope:** embeddings, Chroma, SQLite
 `documents`/`index_jobs` tables, API routes, background jobs, RAG, frontend (M3–M4), OCR (post-MVP).
@@ -135,14 +141,16 @@ sequenceDiagram
 src/localmind/ingestion/
 ├── __init__.py        public API re-exports (discover, ingest_file, models, errors)
 ├── errors.py          IngestionError hierarchy + ErrorCode enum (stable codes)
-├── models.py          frozen dataclasses: IngestionLimits, DiscoveredFile, ValidatedFile,
-│                      TextBlock, ParsedDocument, DocumentChunk, IngestionResult, DiscoveryReport
-├── path_guard.py      ApprovedRoot, PathGuard (lexical policy, component walk, validated open/read)
+├── models.py          frozen dataclasses: IngestionLimits, DiscoveredFile, TextBlock,
+│                      ParsedDocument, DocumentChunk, ErrorInfo, IngestionResult, DiscoveryReport;
+│                      pipeline_fingerprint(), pipeline_version()
+├── path_guard.py      PathGuard, ValidatedFile (lexical policy, component walk, validated open/read)
 ├── _winfs.py          Windows-only ctypes helpers: GetFinalPathNameByHandleW, attribute constants
 ├── discovery.py       discover(): bounded, sorted, non-following directory walk
 ├── normalize.py       Unicode/whitespace normalization (NORMALIZER_VERSION)
 ├── parsers/
-│   ├── __init__.py    registry: file_type → parser; Parser protocol
+│   ├── __init__.py    re-exports parse_pdf / parse_docx / parse_txt and their version constants
+│   │                  (no registry object: pipeline.py dispatches on the validated file_type)
 │   ├── pdf.py         pypdf, per page (PDF_PARSER_VERSION)
 │   ├── docx.py        zip pre-check + python-docx, body order paragraphs + tables
 │   └── txt.py         BOM / UTF-8 / cp1258 / cp1252 decoding chain
@@ -154,7 +162,7 @@ tests/unit/ingestion/
 ├── builders.py        synthetic PDF (stdlib, hand-written objects) / DOCX (python-docx) / TXT
 ├── test_path_guard.py test_path_guard_windows.py test_discovery.py
 ├── test_parser_pdf.py test_parser_docx.py test_parser_txt.py test_normalize.py
-├── test_chunker.py    test_pipeline.py
+├── test_chunker.py    test_fingerprint.py    test_pipeline.py    test_error_contract.py
 ```
 
 No binary fixtures are committed. Every fixture is generated in a temporary directory from
@@ -340,7 +348,8 @@ class TextBlock:
     index: int                  # 0-based, document order
     kind: BlockKind
     page: int | None            # 1-based physical PDF page; None for DOCX/TXT
-    heading_level: int | None   # DOCX "Heading N" styles
+    heading_level: int | None   # DOCX only: "Title" = 0, "Heading N" = N; None otherwise.
+                                # Always test with `is not None`: 0 is a real level (H-0).
     char_start: int             # offsets into ParsedDocument.text (code points, [start, end))
     char_end: int
 
@@ -404,6 +413,28 @@ class DocumentChunk:
     pipeline_version: str       # human-readable label only, never compared
 ```
 
+Implemented interfaces (`chunker.py`, M2.4-T2):
+
+```python
+CHUNKER_VERSION = "chunk-1"
+CHUNK_ID_SCHEME = "cid-1"
+
+def chunk_document(document: ParsedDocument, *, directory_id: str, path_key: str,
+                   fingerprint: str, limits: IngestionLimits) -> tuple[DocumentChunk, ...]: ...
+    # ValueError if not 200 <= chunk_size <= 4000 or not 0 <= chunk_overlap <= chunk_size // 4;
+    # () for a document without blocks; TOO_MANY_CHUNKS before the chunk that would exceed the limit
+
+def chunk_id(*, directory_id: str, path_key: str, source_sha256: str, fingerprint: str,
+             chunk_index: int, char_start: int, char_end: int) -> str: ...
+    # ValueError if a field contains "\x1f", path_key is empty / not NFC / starts with "/" /
+    # contains "\\", source_sha256 is not 64 lowercase hex, fingerprint is not pf1_ + 24 hex,
+    # or an integer is negative or char_end < char_start
+```
+
+`chunk_document` trusts the `fingerprint` it is given: the caller must pass
+`pipeline_fingerprint(document.file_type, limits)`, which `ingest_file` does. The algorithm and
+the heading policy are recorded in §8.2.1.
+
 ### 5.6 Pipeline result (`pipeline.py`)
 
 ```python
@@ -422,22 +453,60 @@ class IngestionResult:
     document: ParsedDocument | None
     chunks: tuple[DocumentChunk, ...]
     error: ErrorInfo | None     # ErrorInfo(code, safe_message, retryable); never content or paths
+    warnings: tuple[str, ...] = ()   # M2.4-T1: last field, immutable default; parsed → the
+                                     # document's warnings; no_text → NoExtractableText.warnings
 
 def pipeline_fingerprint(file_type: Literal["pdf", "docx", "txt"], limits: IngestionLimits) -> str: ...
-    # the ONLY implementation of §8.4; M3 calls it to decide "unchanged" before reading a file
-    # and must never rebuild the fingerprint itself
+    # in models.py; the ONLY implementation of §8.4; M3 calls it to decide "unchanged" before
+    # reading a file and must never rebuild the fingerprint itself
 
 def ingest_file(guard: PathGuard, directory_id: str, rel_path: str,
                 limits: IngestionLimits) -> IngestionResult: ...
+    # exported from localmind.ingestion
 ```
+
+**Orchestration (implemented, M2.4-T3).** `ingest_file`:
+1. calls `guard.open_validated(directory_id, rel_path)` exactly once, with the exact `rel_path`;
+   nothing else touches the filesystem, and nothing is reopened;
+2. computes `pipeline_fingerprint(vf.file_type, limits)`;
+3. enforces the **per-call** `limits.max_file_bytes` on the validated size (`FILE_TOO_LARGE`),
+   in addition to the guard's own construction-time limit (§6.3 step 4);
+4. reads once with `read_all()` and **closes the handle before parsing**; the context manager
+   also closes it on every failure path;
+5. dispatches on the validated `file_type` to `parse_pdf`, `parse_docx` or `parse_txt`, which
+   parse the same bytes once;
+6. checks that `document.source_sha256` equals the hash of the validated read and that
+   `document.file_type` equals the validated type; a mismatch is a bug and raises `RuntimeError`;
+7. calls `chunk_document` with the validated `path_key` and the fingerprint from step 2.
+
+The pipeline itself logs nothing. Results contain only picklable values (D1); a trusted in-process
+pickle round trip of parsed, no_text, failed and invalid-path results is tested.
+
+**Result semantics and metadata by failure stage (implemented, M2.4-T3).**
+
+| Stage reached | Typical codes | `status` | `rel_path`, `path_key`, `path_ref` | `file_type`, `size`, `final_path`, `pipeline_fingerprint` | `source_sha256` | `document`, `chunks` | `warnings` |
+|---|---|---|---|---|---|---|---|
+| Success | — | `parsed` | from the `ValidatedFile` | set | set | set | `document.warnings` |
+| Rejected before a `ValidatedFile` exists | `INVALID_PATH`, `OUTSIDE_ROOT`, `NOT_FOUND`, `UNSUPPORTED_TYPE`, guard `FILE_TOO_LARGE`, `HARD_LINK`, … | `failed` | `rel_path` as given; `path_key`, `path_ref` from `_path_identifiers` (§6.5) | `None` | `None` | `None`, `()` | `()` |
+| Validated, not read | per-call `FILE_TOO_LARGE`, `FILE_CHANGED` | `failed` | from the `ValidatedFile` | set | `None` | `None`, `()` | `()` |
+| Read, parsing or chunking failed | `CORRUPT_DOCUMENT`, `ENCRYPTED`, `ENCRYPTED_UNSUPPORTED`, `TOO_MANY_PAGES`, `TOO_MUCH_TEXT`, `ZIP_LIMIT`, `TOO_MANY_CHUNKS`, … | `failed` | from the `ValidatedFile` | set | set | `None`, `()` | `()` |
+| Read, no letters or digits | `NO_TEXT` | `no_text` | from the `ValidatedFile` | set | set | `None`, `()` | `NoExtractableText.warnings` |
+
+There is never a partial document or a partial chunk list: any result other than `parsed` has
+`document=None` and `chunks=()`. `error` is `ErrorInfo(exc.code, exc.safe_message,
+exc.retryable)`, built from the exception's fixed fields; exception text is never stringified into
+a result.
 
 **Error scope (R6):**
 - `ingest_file` converts **only** `IngestionError` subclasses (per-file problems) into a result
-  with `status` `failed` or `no_text`.
+  with `status` `failed` or `no_text` (approved option A, implemented in M2.4-T3). It never
+  catches `Exception` or `BaseException` broadly, and M2 defines no `INTERNAL_ERROR`.
 - `RootRejected` derives from a separate base class, `IngestionJobError`. It is never caught by
   `ingest_file`: it propagates, and M3 stops the job without reconciling deletions.
-- Any other exception is a bug and propagates, so tests catch it. In production M3's per-file
-  safety net records `failed / INTERNAL_ERROR`, logging only the exception *class name*.
+- Any other exception is a bug and propagates, so tests catch it. This includes a
+  `PackageNotFoundError` from `pipeline_fingerprint` and the `RuntimeError` of step 6 above.
+  `INTERNAL_ERROR` is an **M3 job-boundary** concern: M3's per-file safety net records
+  `failed / INTERNAL_ERROR`, logging only the exception *class name* (§16.3).
 
 ### 5.7 Typed errors (`errors.py`)
 
@@ -446,8 +515,15 @@ class IngestionError(Exception):        # per-file → becomes an IngestionResul
     code: ErrorCode             # StrEnum, stable, documented in API_CONTRACT in M3
     status: Literal["failed", "no_text"]
     retryable: bool
-    def __init__(self, code: ErrorCode, safe_message: str) -> None: ...
+    def __init__(self, code: ErrorCode, safe_message: str | None = None) -> None: ...
+    # safe_message defaults to the fixed sentence for the code; args == (code, safe_message)
     # __str__/__repr__ return only "<code>: <safe_message>"; never chained library text
+
+class NoExtractableText(IngestionError):
+    status = "no_text"
+    def __init__(self, code: ErrorCode, safe_message: str | None = None, *,
+                 warnings: tuple[str, ...] = ()) -> None: ...
+    # self.warnings = tuple(sorted(set(warnings)))   (M2.4-T1)
 
 class IngestionJobError(Exception):     # job-level → propagates, never a per-file result
     code: ErrorCode
@@ -467,6 +543,19 @@ class RootRejected(IngestionJobError): ...
 | `CorruptDocument` | `CORRUPT_DOCUMENT` (parser raised; the library message is **not** surfaced) | failed | no |
 | `NoExtractableText` | `NO_TEXT` | **no_text** | no |
 | `ParseTimeout` | `PARSE_TIMEOUT`, `PARSER_CRASHED` (raised by the isolation boundary, D1; defined in M2) | failed | `PARSE_TIMEOUT`: yes |
+
+**Warnings (M2.4-T1).** `normalize.KNOWN_WARNINGS` is the closed set of warning codes:
+`PDF_UNMAPPED_GLYPHS`, `DOCX_TRACKED_CHANGES`, `DOCX_TEXTBOX_IGNORED`,
+`DOCX_HEADER_FOOTER_OMITTED`, `DOCX_NOTES_OMITTED`, `DOCX_COMMENTS_OMITTED` and
+`TXT_LEGACY_ENCODING_GUESSED`.
+- `normalize_document` sorts and de-duplicates the parser's warnings. A code outside the set is a
+  programming error (`ValueError`, which propagates).
+- When normalization ends in `NO_TEXT`, the same tuple travels on `NoExtractableText.warnings`
+  (one shared mechanism for PDF, DOCX and TXT, resolving F-3 and D-5), and `ingest_file` copies
+  it to `IngestionResult.warnings`. Warnings are never derived from exception messages or text.
+- The `NoExtractableText` constructor does not itself check codes against the set. Only the
+  normalizer creates it with warnings.
+- Pickling keeps `code`, `status`, `retryable`, `warnings` and `str()` (tested).
 
 The `safe_message` is a fixed English sentence per code, optionally with numbers (for example
 "PDF has 2,345 pages; limit is 2,000"). It never contains document text, library or OS exception
@@ -567,6 +656,18 @@ Applied to the `rel_path` from discovery and to every component of it:
 | Backslashes | `a\b` (rel_path uses `/` only) | `INVALID_PATH` |
 | Dot-names or temporary names (D10) in **any** component, directory or file | `.git/x.txt`, `notes/.env.txt`, `~$report.docx`, `a/Thumbs.db` | `EXCLUDED_NAME` |
 
+**Check order in `open_validated` (implemented).** The first failing check decides the code:
+1. lexical policy (this table): `PathRejected`;
+2. `verify_root`: `RootRejected`, job-level, propagates out of `ingest_file`;
+3. component walk (§6.3 step 1): `NOT_FOUND`, `PERMISSION_DENIED`, `LINK_OR_REPARSE_POINT`,
+   `EXCLUDED_NAME`, `NOT_REGULAR_FILE`;
+4. extension: `UNSUPPORTED_TYPE`;
+5. open and handle checks (§6.3 steps 3–4): `NOT_REGULAR_FILE`, `HARD_LINK`, `FILE_TOO_LARGE`
+   (guard limit), attribute codes, final-path codes, `FILE_CHANGED`.
+
+So a missing file with an unsupported extension (`x.xyz`) gives `NOT_FOUND`, not
+`UNSUPPORTED_TYPE`. `ingest_file` then adds the per-call size check (§5.6).
+
 8.3 short names such as `PROGRA~1` are not rejected lexically. They are neutralized by the
 final-path comparison in §6.3, which reports long names and must match the requested spelling
 exactly. Hidden and system *attributes* cannot be seen lexically. §6.3 step 1 checks them on every
@@ -622,8 +723,9 @@ component.
      `st_dev` and `st_ino`.
    - The SHA-256 is computed incrementally over exactly the bytes returned, and those same bytes
      are passed to the parser.
-6. The handle is closed in `finally` / `__exit__`. Parsers get `bytes` and the parser registry
-   never touches the filesystem.
+6. The handle is closed by `ValidatedFile.close()` / `__exit__`; `read_all()` also closes it when
+   it raises `FILE_CHANGED`. `ingest_file` closes it before parsing. Parsers get `bytes` and never
+   touch the filesystem.
 
 ### 6.4 TOCTOU: what this design does and does not guarantee
 
@@ -704,6 +806,19 @@ be described as "sandboxed".
       opens paths that come from discovery.
 - **Vietnamese paths** such as `Tài liệu/ghi chú.txt` need no special handling: NTFS stores UTF-16,
   and Python's wide-character APIs are used throughout.
+- **Diagnostic identity (`path_ref`, M2.4-T3 hotfix).**
+  `path_key, path_ref = _path_identifiers(directory_id, rel_path)` computes
+  `path_ref = "p_" + sha256((directory_id + "\x1f" + path_key).encode("utf-8", "surrogatepass")).hexdigest()[:16]`.
+  - For every valid Unicode path the bytes hashed are identical to strict UTF-8, so existing
+    identities are unchanged. Tests pin ASCII, Vietnamese NFC and NFD, and astral examples.
+  - `surrogatepass` only matters for a `rel_path` containing unpaired surrogates. Such a path is
+    still `INVALID_PATH` by the lexical policy, **before any filesystem access** (tested with the
+    filesystem calls patched to fail). It now receives a deterministic diagnostic `path_ref`
+    instead of crashing with `UnicodeEncodeError`.
+  - `path_ref` is a diagnostic and log identifier only. It authorizes nothing: access is decided
+    solely by §6.2–§6.3 on the exact `rel_path`.
+  - `errors="ignore"` or `"replace"` are not used, because they would make distinct invalid paths
+    collide.
 
 ---
 
@@ -863,16 +978,27 @@ Shared rules:
   added. The document is not rejected, but the UI can show the warning in M3.
 - **Errors.** The checks run in this order. The original message is always discarded; only the
   class name may be logged at `DEBUG`.
-  1. `pypdf.errors.DependencyError` gives `ENCRYPTED_UNSUPPORTED`. It is **not** a `PyPdfError`
-     subclass (verified on 7.2.0) and is never left to propagate.
-     *Known limitation (F-4, deferred to M2.4, §16.2):* pypdf also raises it for non-crypto
-     decoders, such as JBIG2 without `jbig2dec` or Brotli without `brotli`. An unencrypted PDF can
-     therefore be mislabelled.
+  0. The policy signal `_UnsupportedEncryption` gives `ENCRYPTED_UNSUPPORTED`.
+  1. `pypdf.errors.DependencyError` is **not** a `PyPdfError` subclass (verified on 7.2.0) and is
+     never left to propagate. **F-4 (implemented, M2.4-T1):** it is classified by the module of
+     the innermost traceback frame, wherever it is raised (initialization or extraction):
+     - `pypdf._crypt_providers*` (AES without a provider) → `ENCRYPTED_UNSUPPORTED`;
+     - anything else, including `pypdf.filters` (Brotli without `brotli`, JBIG2 without
+       `jbig2dec`) and unknown origins → `CORRUPT_DOCUMENT`.
+
+     Only the module name is read from the traceback, never the message, and the reference is
+     dropped immediately. An import-time check requires `pypdf._crypt_providers` to exist.
+     *Semantic limitation (accepted):* a valid PDF that needs an unavailable decoder is reported
+     as `CORRUPT_DOCUMENT`, which overstates the cause; no new `ErrorCode` was added. A Brotli
+     xref stream reaches the parser already wrapped in `PdfReadError`. The classification
+     depends on pypdf's internal module layout and must be re-verified on every pypdf upgrade.
+     If the layout changes, AES is still rejected, as `CORRUPT_DOCUMENT`.
   2. `FileNotDecryptedError` gives `ENCRYPTED`.
   3. The following, raised during open or extraction, give `CORRUPT_DOCUMENT`: any other
      `pypdf.errors.PyPdfError`, which includes `PdfReadError`, `PdfStreamError` and
-     `LimitReachedError`; and `ValueError`, `KeyError`, `IndexError`, `TypeError`,
-     `AssertionError`, `RecursionError` or `zlib.error`.
+     `LimitReachedError`; and `NotImplementedError`, `ValueError` (including `UnicodeError`),
+     `KeyError`, `IndexError`, `TypeError`, `AttributeError`, `AssertionError`,
+     `RecursionError`, `zlib.error`, `struct.error` or `OverflowError`.
 - **Ignored:** JavaScript, attachments, forms, annotations, outlines and XMP. Annotations could be
   added later behind a decision.
 - **Extraction limitations (accepted for M2, documented for users):**
@@ -1067,8 +1193,8 @@ returns text.
 
 - Parts are found read-only, through `package.iter_parts()` and their content types.
   `Section.header` and `Section.footer` are never accessed.
-- **Like F-3, these warnings are lost when the document ends as `NO_TEXT`.** This limitation is
-  tracked in §16.2.
+- **On `NO_TEXT` these warnings are kept** (D-5, resolved in M2.4-T1 through the shared
+  `NoExtractableText.warnings` mechanism, §5.7).
 
 **Character limit:** see §7.2.2 (D-4). The M2.3d-1 limitations D-1 to D-3 are resolved in §7.2.2.
 
@@ -1266,6 +1392,16 @@ distinguished reliably, so the chain is a *policy*, not a detection:
 
 TXT files above `max_txt_bytes` give `FILE_TOO_LARGE`.
 
+- **Malformed BOM payload (R-3, verified in M2.4-T1).** A UTF-8 BOM followed by invalid UTF-8, a
+  UTF-16 BOM followed by an odd number of bytes, or a UTF-16 BOM followed by an unpaired
+  surrogate gives `CORRUPT_DOCUMENT`, not `BINARY_TEXT_FILE`. The test suite covers the UTF-8 case;
+  the UTF-16 cases were verified by probe and are an M2.5 test item.
+- **Newlines (R-2, M2.4-T1).** `txt.py` uses the public helper `normalize.unify_newlines`
+  (`\r\n`, `\r`, U+2028 and U+2029 become `\n`) instead of a private function. Behaviour is
+  unchanged.
+- **Performance (R-1, open debt).** A 20 MiB synthetic TXT takes about 7–14 s, and
+  `TOO_MUCH_TEXT` does not stop work early.
+
 ---
 
 ## 8. Deterministic chunking
@@ -1334,6 +1470,66 @@ sequences, or many astral code points.
 Block and heading provenance: `block_start` and `block_end` come from a binary search over block
 spans. `heading_path` is the stack of DOCX headings in effect at `char_start`.
 
+#### 8.2.1 Implementation record (`chunk-1`, M2.4-T2)
+
+The exact rules below are pinned by tests and by an independent reference implementation that
+matched the chunker on 1,500 randomized documents. Changing any of them requires bumping
+`CHUNKER_VERSION`.
+- **Segments.** PDF: consecutive blocks with the same `page` form one segment, and a PDF block
+  without a page is a `ValueError`. DOCX and TXT: one segment from the first block start to the
+  last block end.
+- **Window.** `hard_end = min(start + size, b)`; the search region is `[start + size // 2,
+  hard_end)`, and a match must lie entirely inside it. The last match of the highest priority
+  present wins, and `end` is placed:
+  1. `"\n\n"` at `i` → `end = i + 2`;
+  2. `"\n"` at `i` → `end = i + 1`;
+  3. one of `. ! ? … ;` at `i` followed by whitespace at `i + 1` → `end = i + 2`;
+  4. whitespace (`str.isspace`) at `i` → `end = i + 1`;
+  5. hard cut at `hard_end`, moved back over at most 32 code points while `text[end]` is a
+     *joiner*: `unicodedata.combining(c) != 0`, U+200D, U+FE00–U+FE0F or U+E0100–U+E01EF. If a
+     joiner is still there after 32 steps, or `end` reaches the region start, the cut stays at
+     `hard_end`.
+
+  Priorities 1–2 use bounded `str.rfind`; 3–4 use one backward scan of the region. There are no
+  regular expressions and no rescans of the document.
+- **Trimming.** Leading and trailing whitespace is removed by moving the offsets; a window that
+  is only whitespace emits nothing.
+- **Next start.** `nxt = max(end - overlap, start + 1)`. If `nxt` is not a word start (a
+  non-whitespace code point at the segment start or after whitespace), the first word start in
+  `[nxt, min(nxt + overlap, end))` is used; otherwise `nxt` stays. Progression uses the untrimmed
+  `end`.
+- **Progress bound (derived from the implementation).** Every non-final window ends at
+  `end > start + size // 2`: a boundary match lies inside the search region, and a hard-cut
+  back-off that would reach the region start falls back to `hard_end`. Because the next start is
+  `>= end - overlap`, each iteration advances by at least `size // 2 + 1 - overlap`. Under the
+  validated settings (`size >= 200`, `overlap <= size // 4`) that is at least `size // 4 + 1`
+  (at least 51), and 351 at the default 1,000/150. This is tighter than, and consistent with, the
+  conservative §8.2 statement (`>= size // 4 - 32`). A segment therefore needs at most
+  `ceil(len / (size // 4 + 1)) + 1` windows; the tests assert the looser
+  `ceil(len / (size // 4 - 32)) + 1`. Each window scans at most `size` code points, so the work is
+  linear in the text length. The bound was checked on 3,000 random documents, and an adversarial
+  input with whitespace exactly at the start of each search region reaches it (351 at 1,000/150).
+- **Observed on stress fixtures (not a bound).** At 1,000/150 the review measured a minimum
+  advance of 849–850 code points for 10,000 combining marks on one base letter, a
+  2,000,000-character string without whitespace, emoji ZWJ sequences and repeated punctuation.
+  These inputs have no usable boundary, so windows end at or just before `hard_end`
+  (`size - overlap` = 850, or 849 after a one-code-point joiner back-off). Inputs with boundaries
+  early in the search region advance less, down to the bound above.
+- **Limits.** `TOO_MANY_CHUNKS` is raised before the chunk that would exceed
+  `max_chunks_per_document` is created, with no cause or context.
+- **Grapheme limitation.** Runs of more than 32 joiners, and clusters not built from joiners
+  (for example regional-indicator flag pairs), can be split at a hard cut. A hard maximum chunk
+  length and intact arbitrary grapheme clusters cannot both be guaranteed; the maximum length wins.
+- **Headings (H-0).** One pass keeps a stack of `(level, label)`. For a block with
+  `heading_level is not None`, entries with a level `>=` the new level are removed and the new
+  heading is pushed, so a `Title` (level 0) clears the stack. The label is the heading text's
+  first 120 code points, with trailing whitespace removed. A chunk takes the stack in effect after
+  its `block_start`. If the stack is deeper than 3: with a `Title` at the bottom, the path is the
+  Title plus the two most specific headings; otherwise it is the three most specific headings.
+  Tested: skipped levels (H1 → H3 → H2), consecutive titles, repeated identical headings, section
+  transitions, depth above 3 with and without a Title, and truncation of astral labels. PDF and TXT
+  chunks have `()`.
+
 ### 8.3 Compatibility with M3 and M4
 
 | Need | Provided by |
@@ -1398,6 +1594,28 @@ pipeline_version = f"{parser}+{normalizer}+{chunker}:{chunk_size}/{chunk_overlap
   - a chunk setting change;
   - a pypdf, python-docx or lxml upgrade;
   - a Python upgrade with new Unicode tables.
+
+**Implementation notes (M2.4-T2).**
+- `pipeline_fingerprint` lives in `models.py` and imports the version constants inside the
+  function, so there is no import cycle. Importing `localmind.ingestion.parsers` loads pypdf,
+  python-docx and lxml for every file type; only the *values* are type-specific.
+- Runtime versions come from three small providers, `_distribution_version(name)`
+  (`importlib.metadata.version`), `_libxml2_version()` and `_unicode_version()`. Tests replace
+  them to pin goldens. A missing distribution raises `PackageNotFoundError`, which propagates;
+  no default version is ever substituted. The TXT fingerprint never calls the library providers
+  (tested with a recording stub).
+- The PDF `pypdf_config` values are read from `parsers.pdf.PDF_PYPDF_CONFIGURATION`, so the
+  fingerprint cannot drift from the configuration actually used. The policy id
+  `"rc4-standard-v1v2"` is a constant in `models.py`.
+- `pipeline_version(file_type, limits)` returns the display label, for example
+  `"txt-1+norm-1+chunk-1:1000/150"`.
+- With the pinned test versions (pypdf 7.2.0, python-docx 1.2.0, lxml 6.2.1, libxml2 2.11.9,
+  Unicode 15.1.0) and the default 1,000/150, the goldens are `pf1_eee7b334d2c2e2a9a492e518` (PDF),
+  `pf1_4cc4751f67cf449586b30009` (DOCX) and `pf1_7d59de2e6fb588b474f06909` (TXT). They equal the
+  runtime values on the development machine (Python 3.13.3). Eleven golden values (3
+  fingerprints, 4 chunk ids, 4 `text_sha256`) were reproduced by an independent script.
+- Repeatability is tested in two isolated (`-I`) child processes, each with its own random hash
+  seed and an explicit check that it imports the tested source tree.
 
 **Chunk id serialization (exact).**
 
@@ -1779,6 +1997,15 @@ owner prefers, together with the version strings that enter the pipeline fingerp
   skip at runtime with a reason. Each report lists every skipped test.
 - Tests do no network I/O, use no Ollama, touch only temporary directories and never use real
   documents.
+- **Coverage is not assurance.** Statement coverage only shows that a line ran. Behavioural
+  assurance comes from the specific security regression rows (§13.2), the differential fuzzing
+  done in the reviews (1,500 PDF inputs for F-4; 1,500 documents for the chunker against an
+  independent reference), independent golden recomputation, and the failure-mode tests. A module
+  at 100 % can still miss a case that no test expresses.
+- **Measured at `b362a97` (2026-12-10):** full Python suite 845 passed, 1 skipped; ingestion 593
+  passed, 1 skipped (Windows file-symlink privilege not granted); `localmind.ingestion` coverage 97 %
+  (`pipeline.py` and `chunker.py` 100 %, `path_guard.py` and `discovery.py` 94 %, `pdf.py` 99 %,
+  `docx.py` and `txt.py` 100 %); ruff, strict mypy and `git diff --check` clean.
 
 ---
 
@@ -1834,6 +2061,10 @@ between parts. There are no commits without owner approval.
   - a test group still fails after two attempts.
 
 ### M2.4 — Chunker, pipeline, documentation
+
+**Status (2026-12-10):** T1 `9b9e6d0`, T2 `383cdf7` and T3 `b362a97` are integrated; T4
+(documentation) is this amendment. The final M2 acceptance (M2.5) is planned in TASKS.md.
+Documentation updates landed in DESIGN_M2, ARCHITECTURE, TASKS, README and `.env.example`.
 - **Owns:**
   - `src/localmind/ingestion/{chunker,pipeline}.py`;
   - `tests/unit/ingestion/{test_chunker,test_pipeline}.py`;
@@ -1912,11 +2143,55 @@ M2.2.** The exact dependency pins were approved in M2.3a (§9.1).
 
 | # | Decision | Ruling |
 |---|---|---|
-| F-3 | Keep `PDF_UNMAPPED_GLYPHS` when a PDF ends as `NO_TEXT` | **Approved in principle; implement in M2.4.** §13.1 item 3 is currently met only in part. `parse()` records the warning on `RawDocument`, but `NoExtractableText` and `IngestionResult` cannot carry it, so `parse_pdf` loses it. M2.4 adds `warnings: tuple[str, ...] = ()` to `NoExtractableText` and a `warnings` field to `IngestionResult`, only after reviewing downstream compatibility (M3 storage, API contract). No code change in M2.3. |
-| F-4 | Separate encryption failures from codec or dependency failures | **Approved in principle; implement in M2.4, subject to review.** Under the existing contract, a `DependencyError` raised *after* encryption classification succeeded (unencrypted, or the supported RC4 subset) gives `CORRUPT_DOCUMENT`. A `DependencyError` during construction keeps `ENCRYPTED_UNSUPPORTED`. **Technical debt:** `CORRUPT_DOCUMENT` overstates the cause for a valid PDF that uses an unavailable decoder. A dedicated code needs an approved contract change. |
+| F-3 | Keep `PDF_UNMAPPED_GLYPHS` when a PDF ends as `NO_TEXT` | **Resolved in M2.4-T1 (`9b9e6d0`)** via `NoExtractableText.warnings` and `IngestionResult.warnings` (§5.6, §5.7). Original ruling: **Approved in principle; implement in M2.4.** §13.1 item 3 is currently met only in part. `parse()` records the warning on `RawDocument`, but `NoExtractableText` and `IngestionResult` cannot carry it, so `parse_pdf` loses it. M2.4 adds `warnings: tuple[str, ...] = ()` to `NoExtractableText` and a `warnings` field to `IngestionResult`, only after reviewing downstream compatibility (M3 storage, API contract). No code change in M2.3. |
+| F-4 | Separate encryption failures from codec or dependency failures | **Resolved in M2.4-T1 (`9b9e6d0`)** by classifying `DependencyError` by origin module (§7.1); existing codes kept, semantic limitation documented. Original ruling: **Approved in principle; implement in M2.4, subject to review.** Under the existing contract, a `DependencyError` raised *after* encryption classification succeeded (unencrypted, or the supported RC4 subset) gives `CORRUPT_DOCUMENT`. A `DependencyError` during construction keeps `ENCRYPTED_UNSUPPORTED`. **Technical debt:** `CORRUPT_DOCUMENT` overstates the cause for a valid PDF that uses an unavailable decoder. A dedicated code needs an approved contract change. |
 | F-5 | Process-wide pypdf logging | **Documented** in §7 (Logging). No code change. |
-| A6/F-3 (D-5) | DOCX omission warnings on `NO_TEXT` | Same limitation as F-3: the five `DOCX_*` warnings are recorded on `RawDocument` but lost when normalization raises `NO_TEXT`. **M2.4 contract:** PDF and DOCX warnings on `NO_TEXT` must be preserved through one shared mechanism (the same `NoExtractableText` / `IngestionResult` change as F-3), not per parser. Deferred in M2.3d-2 by decision. |
-| R-1 | TXT parse time near `max_txt_bytes` | **Technical debt (M2.3b review).** A 20 MiB synthetic TXT takes about 7–14 s. `TOO_MUCH_TEXT` does not stop work early, because the per-line `normalize_text` cost dominates. Review in M2.4. No change to the public limits. |
-| R-2 | `txt.py` imports the private `normalize._unify_newlines` | **Technical debt.** Expose a supported internal helper, or document the coupling. No behaviour change. |
-| R-3 | Malformed BOM payload → `CORRUPT_DOCUMENT` | **Behaviour already in place (M2.3b).** A UTF-8 or UTF-16 BOM whose payload does not decode gives `CORRUPT_DOCUMENT`, not `BINARY_TEXT_FILE`. Record this in §7.3 in M2.4. |
-| H-0 | DOCX `Title` → `heading_level = 0` | **Accepted (M2.3d-2).** M2.4 must check it as `is not None`, never by truthiness, in the chunker `heading_path` and in M3 storage and serialization. |
+| A6/F-3 (D-5) | DOCX omission warnings on `NO_TEXT` | **Resolved in M2.4-T1** with the shared mechanism. Original ruling: Same limitation as F-3: the five `DOCX_*` warnings are recorded on `RawDocument` but lost when normalization raises `NO_TEXT`. **M2.4 contract:** PDF and DOCX warnings on `NO_TEXT` must be preserved through one shared mechanism (the same `NoExtractableText` / `IngestionResult` change as F-3), not per parser. Deferred in M2.3d-2 by decision. |
+| R-1 | TXT parse time near `max_txt_bytes` | **Still open; optimization deferred by owner decision (M2.4).** Original note: **Technical debt (M2.3b review).** A 20 MiB synthetic TXT takes about 7–14 s. `TOO_MUCH_TEXT` does not stop work early, because the per-line `normalize_text` cost dominates. Review in M2.4. No change to the public limits. |
+| R-2 | `txt.py` imports the private `normalize._unify_newlines` | **Resolved in M2.4-T1:** public `unify_newlines`, no behaviour change. Original note: **Technical debt.** Expose a supported internal helper, or document the coupling. No behaviour change. |
+| R-3 | Malformed BOM payload → `CORRUPT_DOCUMENT` | **Recorded in §7.3 (M2.4-T4)**; UTF-16 test cases are an M2.5 item. Original note: **Behaviour already in place (M2.3b).** A UTF-8 or UTF-16 BOM whose payload does not decode gives `CORRUPT_DOCUMENT`, not `BINARY_TEXT_FILE`. Record this in §7.3 in M2.4. |
+| H-0 | DOCX `Title` → `heading_level = 0` | **Accepted (M2.3d-2).** M2.4 must check it as `is not None`, never by truthiness, in the chunker `heading_path` and in M3 storage and serialization. **Chunker part implemented in M2.4-T2 (§8.2.1); M3 storage and serialization remain an M3 requirement (§16.3).** |
+
+### 16.3 Mandatory M3 requirements and M2.4 alignment record
+
+These are **requirements for M3**, not implemented M2 features.
+1. **Unicode validation before persistence.** An in-memory failure result may carry a `rel_path`
+   or `path_key` with unpaired surrogates (invalid-path failures, §6.5). M3 must validate
+   Unicode before any SQLite write, JSON serialization or HTTP response, and must not assume
+   these strings are encodable.
+2. **Invalid-path failures** are recorded, if at all, with safe diagnostic metadata: the
+   `path_ref`, the error code and the fixed safe message. A diagnostic `path_ref` is never a
+   successful document identity, and invalid-path identities never enter successful indexing
+   records.
+3. **No escaped paths for access.** A sanitized or escaped path is never used to authorize or
+   perform filesystem access. Access always goes through `ingest_file` / `open_validated` with a
+   `rel_path` produced by discovery.
+4. **Deletion reconciliation** never includes rejected or invalid-path identities as valid
+   discovered files, and never runs after an incomplete discovery or a `RootRejected` (gate 4,
+   §16.1).
+5. **Retry and invalidation** of `failed` and `no_text` records are defined separately from
+   successful indexing. Retryable codes (`NOT_FOUND`, `PERMISSION_DENIED`, `FILE_CHANGED`,
+   `PARSE_TIMEOUT`) may be retried; `FILE_CHANGED` at most once per job (§11). A stored
+   `failed`/`no_text` result does not skip a later attempt the way a matching
+   `source_sha256` + `pipeline_fingerprint` skips a parsed document.
+6. **`INTERNAL_ERROR`** is produced only by M3's per-file safety net, logging only the exception
+   class name. `ingest_file` lets unexpected exceptions propagate.
+7. **H-0 in storage.** `heading_level = 0` and `heading_path` entries are stored and serialized
+   with `is not None` semantics.
+8. **Settings → `IngestionLimits`.** `LOCALMIND_CHUNK_SIZE`, `LOCALMIND_CHUNK_OVERLAP`,
+   `LOCALMIND_MAX_FILE_MB`, `LOCALMIND_MAX_PDF_PAGES` and `LOCALMIND_MAX_DISCOVERY_FILES` are
+   parsed and validated by `config.py` but **not yet connected** to ingestion. M3 builds
+   `IngestionLimits` from `Settings` and passes the **same** limits to `PathGuard` and
+   `ingest_file`.
+9. **API contract.** Document `warnings` for `no_text` documents and the opaque `chunk_id`
+   format in API_CONTRACT (M3/M4).
+
+**Alignment record (M2.4-T4).** The following text was corrected to match the code:
+- §4: `ValidatedFile` is in `path_guard.py`; the parsers package has no registry object.
+- §5.4–§5.7: `heading_level` 0, the actual `chunk_document` / `chunk_id`, `IngestionResult.warnings`,
+  the `ingest_file` orchestration and stage matrix, the optional `safe_message`, and
+  `NoExtractableText.warnings` / `KNOWN_WARNINGS`.
+- §6.2, §6.3, §6.5: check precedence, handle closure, and the `surrogatepass` `path_ref`.
+- §7.1: the F-4 rule and the complete `CORRUPT_DOCUMENT` exception list.
+- §7.2: D-5 resolved. §7.3: R-2 and R-3 recorded.
+- §8.2.1 and §8.4: the implemented chunking rules, heading policy and fingerprint details.

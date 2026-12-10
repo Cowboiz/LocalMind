@@ -188,20 +188,73 @@ before closing M1b (steps in the M1b report).
       test_api_docs_exposure.py` (7); browser E2E 13/13 (no inference)
 - [ ] Not in scope: commit-author email before publishing the repository
 
-## M2 — Ingestion Core: PathGuard, Parsers, Chunker (≈ 1.5 days)
+## M2 — Ingestion Core: PathGuard, Parsers, Chunker
 
-No embeddings yet — pure, well-tested functions.
+No embeddings yet — pure, well-tested functions. Contract: [DESIGN_M2.md](DESIGN_M2.md).
+**Status (2026-12-10): implemented through M2.4-T3; stable for synthetic testing only.** Not
+connected to any service, route or UI. Real documents are forbidden until the gates below pass.
 
-- [ ] `PathGuard`: resolve, `is_relative_to`, reject UNC/device paths, symlink/junction escapes, extension allowlist, size limit
-- [ ] Parsers: PDF (pypdf, per page), DOCX (paragraphs + tables text), TXT (utf-8 → utf-8-sig → cp1258 → cp1252 fallback)
-- [ ] Chunker: recursive splitter with overlap; keeps page numbers; deterministic
-- [ ] File discovery (recursive, sorted, skips hidden/temp files like `~$*.docx`)
+| Step | Scope | Status |
+|---|---|---|
+| M2.1 | Design contract and decisions D1–D10 | ✅ `5bbe6c1` |
+| M2.2 | `PathGuard`, `FileDiscovery`, typed errors, models | ✅ `ec3f670` |
+| M2.3a | Parser dependency pins (pypdf 7.2.0, python-docx 1.2.0, lxml 6.2.1) | ✅ `00c1688` |
+| M2.3b | TXT parser and shared normalization | ✅ `822ca7f` |
+| M2.3c | PDF parser, scoped pypdf configuration, RC4-only encryption policy | ✅ `267d556` |
+| M2.3d | DOCX parser: OPC/XML preflight, stored/deflate allowlist, bounded member verification, text budget | ✅ `dbccf65` |
+| M2.4-T1 | Warnings on `NO_TEXT`, `IngestionResult.warnings`, F-4 `DependencyError` by origin, public `unify_newlines` | ✅ `9b9e6d0` |
+| M2.4-T2 | Chunker `chunk-1`, `pipeline_fingerprint`, `cid-1` chunk ids, H-0 heading policy | ✅ `383cdf7` |
+| M2.4-T3 | `ingest_file` pipeline, typed error boundary, surrogate-safe diagnostic `path_ref` | ✅ `b362a97` |
+| M2.4-T4 | Documentation alignment (DESIGN_M2, ARCHITECTURE, TASKS, README, `.env.example`) | ✅ written, awaiting review and commit |
+| M2.5 | Final M2 acceptance (synthetic) | ⏳ proposed, below |
 
-**Acceptance**
-- PathGuard tests: `..\..\Windows\win.ini`, absolute path elsewhere, `\\server\share`, symlink to outside, `.exe` → all rejected; Unicode path `D:\Tài liệu\ghi chú.txt` accepted.
-- Parsers extract expected text from fixtures; scanned/empty PDF → `no_text`; corrupt file → typed error.
-- Chunker: no chunk > size; overlap correct; same input → same chunks.
-- Coverage ≥ 80% on `ingestion/`.
+- [x] `PathGuard`: lexical policy, approved-root identity, `lstat` walk without links or reparse points, handle-based final-path containment, single hard link, size limit, bounded read with SHA-256
+- [x] Parsers: PDF (pypdf, per page), DOCX (body paragraphs and tables), TXT (BOM → utf-8 → cp1258 → cp1252)
+- [x] Chunker: deterministic boundary-aware splitter with overlap; never crosses PDF pages; stable ids
+- [x] File discovery: bounded, sorted, no-follow; skips hidden, system and temporary names
+- [x] `ingest_file`: one validated read, parse, normalize, fingerprint, chunk; typed per-file results
+
+**Latest evidence (at `b362a97`, 2026-12-10):** Python suite **845 passed, 1 skipped**; ingestion
+**593 passed, 1 skipped**; `localmind.ingestion` coverage **97 %** (`pipeline.py`, `chunker.py`,
+`docx.py`, `txt.py` 100 %; `pdf.py` 99 %; `path_guard.py`, `discovery.py` 94 %); ruff, strict mypy
+and `git diff --check` clean. The skipped test is the Windows file-symlink case
+(`test_path_guard_windows.py`), which needs a privilege the test account does not have; junction
+and hard-link tests cover the escape. Frontend unchanged since `f087adb` (72 passed, 1 skipped).
+Coverage shows lines executed, not complete behavioural assurance (DESIGN_M2 §13.3).
+
+**Acceptance** (original M2 criteria, all met on synthetic fixtures)
+- [x] PathGuard tests: `..\..\Windows\win.ini`, absolute path elsewhere, `\\server\share`, symlink to outside, `.exe` → all rejected; Unicode path `Tài liệu/ghi chú.txt` accepted.
+- [x] Parsers extract expected text from fixtures; scanned/empty PDF → `no_text`; corrupt file → typed error.
+- [x] Chunker: no chunk > size; overlap correct; same input → same chunks.
+- [x] Coverage ≥ 80% on `ingestion/`.
+
+### M2.5 — Final M2 acceptance (proposed, bounded, synthetic only)
+
+Reuses the accepted M2.2–M2.4 evidence; no security area is reopened without a concrete new finding.
+- [ ] Pipeline-level `NO_TEXT` for a PDF whose only text is U+FFFD → `no_text` with `PDF_UNMAPPED_GLYPHS`.
+- [ ] Windows handle-lifecycle regression in the suite: after `ingest_file` (success, typed failure, unexpected exception) the file can be renamed.
+- [ ] Malformed UTF-16 LE/BE BOM payloads (odd byte count, unpaired surrogate) → `CORRUPT_DOCUMENT`.
+- [ ] One full synthetic end-to-end run: a temporary approved root with TXT, PDF and DOCX plus rejected entries, `discover` → `ingest_file` for every listed file, results checked.
+- [ ] Final gates: full Python suite, ingestion coverage, ruff, strict mypy, `git diff --check`; frontend suite if `frontend/` changed.
+- [ ] Documentation-to-code consistency check of the signatures and tables in DESIGN_M2 §5–§8.
+- [ ] Stable Git checkpoint on the integration branch, meaning **stable for synthetic testing**, not ready for real documents.
+
+### Gates before any real document (all open)
+- [ ] **D1:** bounded parser subprocess (timeout, crash containment). A timeout is not a memory or CPU quota and not a sandbox.
+- [ ] **D4:** reassess residual open-time and reparse risks of the filesystem path.
+- [ ] **L-4:** verify the libxml2 bundled in the lxml wheel against known advisories.
+- [ ] **M3 deletion safety:** no deletion reconciliation after incomplete discovery or `RootRejected`, with tests.
+
+### Technical debt carried forward
+- **R-1:** a 20 MiB TXT takes about 7–14 s; `TOO_MUCH_TEXT` does not stop work early.
+- **Filesystem races:** `os.open` can follow a concurrently swapped reparse point before rejection; a same-size rewrite within the mtime granularity is not detected (D4).
+- **PDF private API:** the encryption policy relies on a private pypdf hook, and F-4 relies on pypdf's internal module layout; both must be re-verified on any pypdf upgrade.
+- **Legacy encodings:** cp1258/cp1252 is a policy, not detection; VNI/TCVN3/VISCII text decodes as mojibake.
+- **Symbol-only text:** a document with no letter or digit is `NO_TEXT`, even if it has symbols.
+- **Extraction scope:** no OCR; complex layouts, multi-column reading order and tables are flattened; DOCX headers, footers, notes, comments and text boxes are not extracted (warnings only).
+- **Grapheme boundaries:** a hard cut can split long joiner runs or flag pairs.
+- **Formatting backlog:** `ruff format --check` reports 10 files (pre-existing; not a gate).
+- **M3 requirements:** Unicode validation before persistence, Settings → `IngestionLimits` wiring, retry rules and H-0 storage (DESIGN_M2 §16.3).
 
 ## M3 — Embedding & Indexing Jobs (≈ 2 days)
 
@@ -209,7 +262,9 @@ No embeddings yet — pure, well-tested functions.
 - [ ] `vector_store.py`: Chroma PersistentClient, telemetry off, collection per embedding model, add/delete/query
 - [ ] Migration for `documents`, `index_jobs` (next free number, see ARCHITECTURE §6)
 - [ ] Repositories: documents, index_jobs
-- [ ] `IndexingService`: hash-based incremental indexing, per-file error isolation, mark missing files deleted, progress updates
+- [ ] `IndexingService`: calls `discover` and `ingest_file`; skips a file only when `source_sha256` **and** `pipeline_fingerprint` match; per-file error isolation (`INTERNAL_ERROR` safety net); marks missing files deleted **only after a complete discovery without `RootRejected`**; progress updates
+- [ ] Mandatory M2 handoff requirements (DESIGN_M2 §16.3): Unicode validation before SQLite/JSON/HTTP, safe handling of invalid-path failures, separate retry rules for `failed`/`no_text`, `heading_level = 0` stored with `is not None`, `Settings` → `IngestionLimits` shared by `PathGuard` and `ingest_file`
+- [ ] D1 subprocess boundary integrated before the first real directory is indexed
 - [ ] On startup: `running` jobs → `interrupted`
 - [ ] Routes: `GET /directories`, `POST /index/jobs`, `GET /index/jobs/{id}`, `GET /documents`, `DELETE /documents/{id}`
 - [ ] Frontend (`frontend/`): Documents page (pick directory, start job, progress bar, table with status/errors)
