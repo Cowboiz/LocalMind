@@ -191,7 +191,8 @@ before closing M1b (steps in the M1b report).
 ## M2 — Ingestion Core: PathGuard, Parsers, Chunker
 
 No embeddings yet — pure, well-tested functions. Contract: [DESIGN_M2.md](DESIGN_M2.md).
-**Status (2026-12-10): implemented through M2.4-T3; stable for synthetic testing only.** Not
+**Status (2026-12-10): ✅ M2 complete — synthetic acceptance passed (M2.5); stable for synthetic
+testing only.** Not
 connected to any service, route or UI. Real documents are forbidden until the gates below pass.
 
 | Step | Scope | Status |
@@ -205,8 +206,8 @@ connected to any service, route or UI. Real documents are forbidden until the ga
 | M2.4-T1 | Warnings on `NO_TEXT`, `IngestionResult.warnings`, F-4 `DependencyError` by origin, public `unify_newlines` | ✅ `9b9e6d0` |
 | M2.4-T2 | Chunker `chunk-1`, `pipeline_fingerprint`, `cid-1` chunk ids, H-0 heading policy | ✅ `383cdf7` |
 | M2.4-T3 | `ingest_file` pipeline, typed error boundary, surrogate-safe diagnostic `path_ref` | ✅ `b362a97` |
-| M2.4-T4 | Documentation alignment (DESIGN_M2, ARCHITECTURE, TASKS, README, `.env.example`) | ✅ written, awaiting review and commit |
-| M2.5 | Final M2 acceptance (synthetic) | ⏳ proposed, below |
+| M2.4-T4 | Documentation alignment (DESIGN_M2, ARCHITECTURE, TASKS, README, `.env.example`) | ✅ `621ec74` |
+| M2.5 | Final M2 acceptance (synthetic): A1–A4 tests | ✅ `06d8abf` |
 
 - [x] `PathGuard`: lexical policy, approved-root identity, `lstat` walk without links or reparse points, handle-based final-path containment, single hard link, size limit, bounded read with SHA-256
 - [x] Parsers: PDF (pypdf, per page), DOCX (body paragraphs and tables), TXT (BOM → utf-8 → cp1258 → cp1252)
@@ -214,8 +215,8 @@ connected to any service, route or UI. Real documents are forbidden until the ga
 - [x] File discovery: bounded, sorted, no-follow; skips hidden, system and temporary names
 - [x] `ingest_file`: one validated read, parse, normalize, fingerprint, chunk; typed per-file results
 
-**Latest evidence (at `b362a97`, 2026-12-10):** Python suite **845 passed, 1 skipped**; ingestion
-**593 passed, 1 skipped**; `localmind.ingestion` coverage **97 %** (`pipeline.py`, `chunker.py`,
+**Final evidence (at `06d8abf`, 2026-12-10):** Python suite **855 passed, 1 skipped**; ingestion
+**603 passed, 1 skipped**; `localmind.ingestion` coverage **97 %** (`pipeline.py`, `chunker.py`,
 `docx.py`, `txt.py` 100 %; `pdf.py` 99 %; `path_guard.py`, `discovery.py` 94 %); ruff, strict mypy
 and `git diff --check` clean. The skipped test is the Windows file-symlink case
 (`test_path_guard_windows.py`), which needs a privilege the test account does not have; junction
@@ -228,16 +229,17 @@ Coverage shows lines executed, not complete behavioural assurance (DESIGN_M2 §1
 - [x] Chunker: no chunk > size; overlap correct; same input → same chunks.
 - [x] Coverage ≥ 80% on `ingestion/`.
 
-### M2.5 — Final M2 acceptance (proposed, bounded, synthetic only)
+### M2.5 — Final M2 acceptance (synthetic only) · ✅ `06d8abf`
 
-Reuses the accepted M2.2–M2.4 evidence; no security area is reopened without a concrete new finding.
-- [ ] Pipeline-level `NO_TEXT` for a PDF whose only text is U+FFFD → `no_text` with `PDF_UNMAPPED_GLYPHS`.
-- [ ] Windows handle-lifecycle regression in the suite: after `ingest_file` (success, typed failure, unexpected exception) the file can be renamed.
-- [ ] Malformed UTF-16 LE/BE BOM payloads (odd byte count, unpaired surrogate) → `CORRUPT_DOCUMENT`.
-- [ ] One full synthetic end-to-end run: a temporary approved root with TXT, PDF and DOCX plus rejected entries, `discover` → `ingest_file` for every listed file, results checked.
-- [ ] Final gates: full Python suite, ingestion coverage, ruff, strict mypy, `git diff --check`; frontend suite if `frontend/` changed.
-- [ ] Documentation-to-code consistency check of the signatures and tables in DESIGN_M2 §5–§8.
-- [ ] Stable Git checkpoint on the integration branch, meaning **stable for synthetic testing**, not ready for real documents.
+Reused the accepted M2.2–M2.4 evidence; no security area was reopened (no new finding). Test-only
+change; no production source modified, and no existing test removed or weakened.
+- [x] A1: pipeline-level `NO_TEXT` for a PDF whose only text is U+FFFD → `no_text` with `PDF_UNMAPPED_GLYPHS`, no document or chunks, no fixture text in diagnostics.
+- [x] A2: real-file handle lifecycle after success, typed failures (corrupt PDF, per-call `FILE_TOO_LARGE`) and an unexpected parser exception: descriptor closed; on Windows the file can also be renamed and deleted (supporting evidence, not proof under every sharing mode).
+- [x] A3: remaining malformed UTF-16 BOM cases → `CORRUPT_DOCUMENT`, no legacy fallback, safe diagnostics (the UTF-8, UTF-16 LE odd-count and UTF-16 BE surrogate cases already existed).
+- [x] A4: `test_end_to_end.py`: `discover` → `ingest_file` over a synthetic approved root (valid TXT/PDF/DOCX, empty, corrupt, unsupported, dot-name, temporary, hidden and excluded-directory entries); ordering, skip reasons, statuses, hashes, fingerprints, independently recomputed chunk ids, offsets, metadata, warnings, run twice for repeatability, log privacy.
+- [x] Final gates: full Python suite, ingestion coverage, ruff, strict mypy, `git diff --check`; frontend unchanged.
+- [x] Documentation-to-code consistency: signatures, version constants, warning codes, fingerprints and `.env.example` names checked against the code.
+- [x] Stable Git checkpoint, meaning **stable for synthetic testing**, not ready for real documents: tag `m2-synthetic-ingestion-stable` (local, not pushed).
 
 ### Gates before any real document (all open)
 - [ ] **D1:** bounded parser subprocess (timeout, crash containment). A timeout is not a memory or CPU quota and not a sandbox.

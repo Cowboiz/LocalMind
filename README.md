@@ -13,10 +13,12 @@ web UI with explicit Live/Mock modes. **M1b**: conversation history — list, re
 (with confirmation), restored after a page reload.
 
 **M2 Ingestion core (backend library, synthetic testing only):** secure file access, PDF/DOCX/TXT
-text extraction and deterministic chunking are implemented and tested, but **not yet connected**
+text extraction and deterministic chunking are implemented and passed synthetic acceptance
+(855 Python tests passed, 1 skipped; ingestion coverage 97 %), but are **not yet connected**
 to the API or UI. There is no document indexing, embedding, search or document Q&A yet (M3–M4).
 Do not point it at real personal documents: production gates are still open (see below).
-Next: M2.5 final acceptance, then M3 (embeddings and indexing jobs).
+Next: the real-document readiness gates (D1 bounded parser subprocess first), then M3
+(embeddings and indexing jobs).
 
 ## Document ingestion (M2, developer preview)
 

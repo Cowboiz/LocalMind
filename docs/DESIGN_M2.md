@@ -9,6 +9,11 @@ integrated on `feature/chat-m1` (last code commit `b362a97`). Where the text and
 disagreed, the text now records the implemented behaviour; §16.3 lists the alignment. The ingestion
 package is **stable for synthetic testing only**. The §16.1 gates (D1, D4, L-4 libxml2, M3 deletion
 safety) are open: no real document may be processed, and nothing in M2 is production-ready.
+
+**Final M2 acceptance (M2.5, 2026-12-10).** The synthetic acceptance tests were integrated in
+`06d8abf` (T4 documentation: `621ec74`). M2 means the ingestion engine passed **synthetic**
+acceptance. It does not authorize processing real personal documents, and it does not claim that
+every security risk has been removed.
 Scope: M2 only — PathGuard, FileDiscovery, parsers (PDF, DOCX, TXT), normalization, Chunker,
 typed errors, and a pure `ingest_file()` pipeline. **Out of scope:** embeddings, Chroma, SQLite
 `documents`/`index_jobs` tables, API routes, background jobs, RAG, frontend (M3–M4), OCR (post-MVP).
@@ -1394,8 +1399,11 @@ TXT files above `max_txt_bytes` give `FILE_TOO_LARGE`.
 
 - **Malformed BOM payload (R-3, verified in M2.4-T1).** A UTF-8 BOM followed by invalid UTF-8, a
   UTF-16 BOM followed by an odd number of bytes, or a UTF-16 BOM followed by an unpaired
-  surrogate gives `CORRUPT_DOCUMENT`, not `BINARY_TEXT_FILE`. The test suite covers the UTF-8 case;
-  the UTF-16 cases were verified by probe and are an M2.5 test item.
+  surrogate gives `CORRUPT_DOCUMENT`, not `BINARY_TEXT_FILE`. Tests cover the UTF-8 case, UTF-16
+  LE with an odd byte count and UTF-16 BE with an unpaired high surrogate (M2.3b). M2.5 added
+  UTF-16 LE with an unpaired high or low surrogate, UTF-16 BE with an odd byte count and UTF-16 BE
+  with an unpaired low surrogate. All give `CORRUPT_DOCUMENT` without falling back to a legacy code
+  page, and with safe diagnostics.
 - **Newlines (R-2, M2.4-T1).** `txt.py` uses the public helper `normalize.unify_newlines`
   (`\r\n`, `\r`, U+2028 and U+2029 become `\n`) instead of a private function. Behaviour is
   unchanged.
@@ -2006,6 +2014,17 @@ owner prefers, together with the version strings that enter the pipeline fingerp
   passed, 1 skipped (Windows file-symlink privilege not granted); `localmind.ingestion` coverage 97 %
   (`pipeline.py` and `chunker.py` 100 %, `path_guard.py` and `discovery.py` 94 %, `pdf.py` 99 %,
   `docx.py` and `txt.py` 100 %); ruff, strict mypy and `git diff --check` clean.
+- **Final, at `06d8abf` (M2.5, 2026-12-10):** full Python suite **855 passed, 1 skipped**;
+  ingestion **603 passed, 1 skipped** (the same Windows file-symlink test); `localmind.ingestion`
+  coverage **97 %** (1,416 statements, 38 missed), with the same per-module figures; ruff, strict
+  mypy (32 files) and `git diff --check` clean. Frontend unchanged since `f087adb`. M2.5 added a
+  pipeline-level PDF `NO_TEXT` warning test, real-file handle-lifecycle tests, the remaining
+  malformed UTF-16 BOM cases, and a `discover` → `ingest_file` end-to-end test over a synthetic
+  root (`test_end_to_end.py`) that is run twice for repeatability.
+- **Uncovered lines that remain:** `pdf.py` line 46 (the import-time branch for a changed pypdf
+  crypto-provider layout), Windows and POSIX fallbacks and rare `OSError` branches in
+  `path_guard.py`, `discovery.py` and `_winfs.py`. They are reached only through unusual operating
+  system failures or library changes, and are reviewed rather than tested.
 
 ---
 
@@ -2062,8 +2081,8 @@ between parts. There are no commits without owner approval.
 
 ### M2.4 — Chunker, pipeline, documentation
 
-**Status (2026-12-10):** T1 `9b9e6d0`, T2 `383cdf7` and T3 `b362a97` are integrated; T4
-(documentation) is this amendment. The final M2 acceptance (M2.5) is planned in TASKS.md.
+**Status (2026-12-10):** T1 `9b9e6d0`, T2 `383cdf7`, T3 `b362a97` and T4 `621ec74` are
+integrated. The final synthetic acceptance (M2.5) is integrated in `06d8abf` (TASKS.md).
 Documentation updates landed in DESIGN_M2, ARCHITECTURE, TASKS, README and `.env.example`.
 - **Owns:**
   - `src/localmind/ingestion/{chunker,pipeline}.py`;
@@ -2149,7 +2168,7 @@ M2.2.** The exact dependency pins were approved in M2.3a (§9.1).
 | A6/F-3 (D-5) | DOCX omission warnings on `NO_TEXT` | **Resolved in M2.4-T1** with the shared mechanism. Original ruling: Same limitation as F-3: the five `DOCX_*` warnings are recorded on `RawDocument` but lost when normalization raises `NO_TEXT`. **M2.4 contract:** PDF and DOCX warnings on `NO_TEXT` must be preserved through one shared mechanism (the same `NoExtractableText` / `IngestionResult` change as F-3), not per parser. Deferred in M2.3d-2 by decision. |
 | R-1 | TXT parse time near `max_txt_bytes` | **Still open; optimization deferred by owner decision (M2.4).** Original note: **Technical debt (M2.3b review).** A 20 MiB synthetic TXT takes about 7–14 s. `TOO_MUCH_TEXT` does not stop work early, because the per-line `normalize_text` cost dominates. Review in M2.4. No change to the public limits. |
 | R-2 | `txt.py` imports the private `normalize._unify_newlines` | **Resolved in M2.4-T1:** public `unify_newlines`, no behaviour change. Original note: **Technical debt.** Expose a supported internal helper, or document the coupling. No behaviour change. |
-| R-3 | Malformed BOM payload → `CORRUPT_DOCUMENT` | **Recorded in §7.3 (M2.4-T4)**; UTF-16 test cases are an M2.5 item. Original note: **Behaviour already in place (M2.3b).** A UTF-8 or UTF-16 BOM whose payload does not decode gives `CORRUPT_DOCUMENT`, not `BINARY_TEXT_FILE`. Record this in §7.3 in M2.4. |
+| R-3 | Malformed BOM payload → `CORRUPT_DOCUMENT` | **Recorded in §7.3 (M2.4-T4)**; the remaining UTF-16 cases were added in M2.5 (`06d8abf`). Original note: **Behaviour already in place (M2.3b).** A UTF-8 or UTF-16 BOM whose payload does not decode gives `CORRUPT_DOCUMENT`, not `BINARY_TEXT_FILE`. Record this in §7.3 in M2.4. |
 | H-0 | DOCX `Title` → `heading_level = 0` | **Accepted (M2.3d-2).** M2.4 must check it as `is not None`, never by truthiness, in the chunker `heading_path` and in M3 storage and serialization. **Chunker part implemented in M2.4-T2 (§8.2.1); M3 storage and serialization remain an M3 requirement (§16.3).** |
 
 ### 16.3 Mandatory M3 requirements and M2.4 alignment record
