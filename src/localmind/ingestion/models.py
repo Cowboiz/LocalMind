@@ -1,6 +1,10 @@
 """Immutable ingestion inputs and results."""
 
+import json
+import unicodedata
 from dataclasses import dataclass
+from hashlib import sha256
+from importlib import metadata
 from pathlib import Path
 from typing import Literal
 
@@ -137,5 +141,84 @@ class IngestionResult:
     warnings: tuple[str, ...] = ()
 
 
-def pipeline_fingerprint(file_type: FileType, limits: IngestionLimits) -> str:  # pragma: no cover
-    raise NotImplementedError
+def _distribution_version(name: str) -> str:
+    return metadata.version(name)
+
+
+def _libxml2_version() -> str:
+    from lxml import etree  # type: ignore[import-untyped]
+
+    return ".".join(map(str, etree.LIBXML_VERSION))
+
+
+def _unicode_version() -> str:
+    return unicodedata.unidata_version
+
+
+def _parser_version(file_type: FileType) -> str:
+    from .parsers import DOCX_PARSER_VERSION, PDF_PARSER_VERSION, TXT_PARSER_VERSION
+
+    versions = {"pdf": PDF_PARSER_VERSION, "docx": DOCX_PARSER_VERSION, "txt": TXT_PARSER_VERSION}
+    try:
+        return versions[file_type]
+    except KeyError:
+        raise ValueError("Unknown ingestion file type") from None
+
+
+_PDF_ENCRYPTION_POLICY = "rc4-standard-v1v2"
+
+
+def pipeline_fingerprint(file_type: FileType, limits: IngestionLimits) -> str:
+    from .chunker import CHUNK_ID_SCHEME, CHUNKER_VERSION
+    from .normalize import NORMALIZER_VERSION
+
+    parser = _parser_version(file_type)
+    libs: dict[str, str] = {}
+    options: dict[str, object] = {}
+    if file_type == "pdf":
+        from .parsers.pdf import PDF_PYPDF_CONFIGURATION
+
+        libs = {"pypdf": _distribution_version("pypdf")}
+        options = {
+            "encryption_policy": _PDF_ENCRYPTION_POLICY,
+            "extraction_mode": "plain",
+            "pypdf_config": {
+                "disable_legacy_handling": PDF_PYPDF_CONFIGURATION.disable_legacy_handling,
+                "jbig2dec_binary": PDF_PYPDF_CONFIGURATION.jbig2dec_binary,
+            },
+        }
+    elif file_type == "docx":
+        libs = {
+            "libxml2": _libxml2_version(),
+            "lxml": _distribution_version("lxml"),
+            "python-docx": _distribution_version("python-docx"),
+        }
+        options = {
+            "content_controls": "include-no-placeholder",
+            "docx_headers": False,
+            "tracked_changes": "accept",
+        }
+    fingerprint_input = {
+        "parser": parser,
+        "normalizer": NORMALIZER_VERSION,
+        "chunker": CHUNKER_VERSION,
+        "chunk_id_scheme": CHUNK_ID_SCHEME,
+        "chunk_size": limits.chunk_size,
+        "chunk_overlap": limits.chunk_overlap,
+        "unicode": _unicode_version(),
+        "libs": libs,
+        "options": options,
+    }
+    canonical = json.dumps(
+        fingerprint_input, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    return "pf1_" + sha256(canonical.encode("ascii")).hexdigest()[:24]
+
+
+def pipeline_version(file_type: FileType, limits: IngestionLimits) -> str:
+    from .chunker import CHUNKER_VERSION
+    from .normalize import NORMALIZER_VERSION
+
+    parser = _parser_version(file_type)
+    settings = f"{limits.chunk_size}/{limits.chunk_overlap}"
+    return f"{parser}+{NORMALIZER_VERSION}+{CHUNKER_VERSION}:{settings}"
